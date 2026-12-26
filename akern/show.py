@@ -85,11 +85,13 @@ class Show:
         return ""
 
     def output(self, text: str) -> str:
-        """A result's output: its text after the [exit N] line, 10 lines at most."""
+        """A result's output: its text after the [exit N] line, 10 lines at most,
+        and 500 characters of each."""
         lines = text.split("\n")[1:]
         if lines and lines[-1] == "":
             lines.pop()
-        shown = [(self.tag("output", GREEN) if n == 0 else " " * 7) + line + "\n" for n, line in enumerate(lines[:10])]
+        clipped = [line if len(line) <= 500 else line[:500] + " …" for line in lines[:10]]
+        shown = [(self.tag("output", GREEN) if n == 0 else " " * 7) + line + "\n" for n, line in enumerate(clipped)]
         more = [f"       … {len(lines) - 10} more lines\n"] if len(lines) > 10 else []
         return "".join(shown + more)
 

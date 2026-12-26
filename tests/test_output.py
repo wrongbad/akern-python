@@ -2,8 +2,8 @@
 
 import pytest
 
-from akern.events import Image, Text
-from akern.output import IMAGE_LIMIT, LIMIT, media_type, show
+from akern.events import Text
+from akern.output import media_type, show
 
 PNG = b"\x89PNG\r\n\x1a\n"
 
@@ -30,11 +30,6 @@ def test_text(shown, data, text):
     assert shown(data) == [Text(text="[exit 0]\n" + text)]
 
 
-def test_text_cut_inside_a_character(shown):
-    [text] = shown(b"x" * (LIMIT - 1) + "é".encode())
-    assert text.text.startswith(f"[exit 0; cut at {LIMIT} of {LIMIT + 1} bytes") and "xxx" in text.text
-
-
 @pytest.mark.parametrize("data", [b"\x7fELF\x02\0\0", bytes(range(128, 256)), "text".encode("utf-16")])
 def test_binary_is_named(shown, tmp_path, data):
     assert shown(data) == [Text(text=f"[exit 0]\n[{len(data)} bytes, not text, not shown. It is in {tmp_path / 'out'}]")]
@@ -43,8 +38,3 @@ def test_binary_is_named(shown, tmp_path, data):
 def test_image(shown):
     text, image = shown(PNG)
     assert text.text == "[exit 0]\n[image/png, 8 bytes]" and image.url == "data:image/png;base64,iVBORw0KGgo="
-    assert isinstance(shown(PNG.ljust(IMAGE_LIMIT, b"\0"))[1], Image)
-    [big] = shown(PNG.ljust(IMAGE_LIMIT + 1, b"\0"))
-    assert "not shown: the limit is" in big.text
-    [failed] = shown(PNG, "exit 1")
-    assert failed.text.startswith("[exit 1]\n[8 bytes of image/png, not shown: the command failed")

@@ -20,7 +20,7 @@ from .tools import TOOLS
 
 async def model(bus: Bus, session: Session) -> AsyncIterator[Event]:
     context = Context(session)
-    system = system_prompt(session.context)
+    system = system_prompt(session)
     run = turn = 0
     talking: asyncio.Task | None = None  # the turn in flight
     async for event in bus:

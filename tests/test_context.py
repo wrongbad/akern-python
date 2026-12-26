@@ -87,6 +87,7 @@ def test_back_cuts_what_came_since(context):
     assert words([one]) == ["one " + "x" * 5000], "what was accepted before is as it was"
     assert asked.tool_uses[0].id == answer.content[0].tool_use_id == "t"
     assert answer.content[0].text.startswith("y" * CUT + "\n[cut: 5000 characters, all of them in ")
+    assert str(context.session.output("t")) in answer.content[0].text, "it says where the call's output is"
     assert answer.content[1].text == "and this?"
     assert "y" * 5000 in context.rejected.read_text()
     assert not context.back(), "there is nothing more to go back to"

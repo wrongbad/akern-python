@@ -20,7 +20,7 @@ from . import ProviderError
 
 STOPS = {"stop": "end_turn", "tool_calls": "tool_use", "function_call": "tool_use",
          "length": "max_tokens", "content_filter": "refusal"}
-REJECTED = (400, 413, 422)  # the messages are at fault, or too many
+REJECTED = (400, 413, 422, "context_length_exceeded")  # the messages are at fault, or too many
 
 
 async def stream(request: Request) -> AsyncIterator[Event]:
@@ -36,8 +36,8 @@ async def stream(request: Request) -> AsyncIterator[Event]:
         async with client.stream("POST", f"{base}/chat/completions", json=body(request, model),
                                  headers={"Authorization": f"Bearer {key}"}) as response:
             if response.is_error:
-                raise ProviderError(f"openai: {error_message((await response.aread()).decode())}",
-                                    rejected=response.status_code in REJECTED)
+                why = error_message((await response.aread()).decode())
+                raise ProviderError(f"openai: {why}", rejected=rejects(response.status_code, why))
             async for line in response.aiter_lines():
                 if text := reply.read(line):
                     yield TextDelta(text=text)
@@ -93,6 +93,7 @@ class Reply:
     stop: str | None = None
     usage: dict[str, Any] = field(default_factory=dict)
     errors: str = ""  # what came that is not the stream: an error body, say
+    rejected: bool = False
 
     def read(self, line: str) -> str:
         """Takes in one line of the stream; returns the text it adds."""
@@ -103,7 +104,8 @@ class Reply:
             except json.JSONDecodeError:  # [DONE]
                 return ""
             if error := chunk.get("error"):
-                self.errors += error_message(json.dumps({"error": error}))
+                self.errors += (why := error_message(json.dumps({"error": error})))
+                self.rejected = rejects(error.get("code") if isinstance(error, dict) else None, why)
                 return ""
             if chunk.get("usage"):
                 self.usage = chunk["usage"]
@@ -135,7 +137,8 @@ class Reply:
 
     def result(self) -> Result:
         if not self.stop:
-            raise ProviderError(f"openai: {error_message(self.errors) or 'the stream ended without a reply'}")
+            raise ProviderError(f"openai: {error_message(self.errors) or 'the stream ended without a reply'}",
+                                rejected=self.rejected)
         uses = [ToolUse(id=c["id"], name=c["name"], input=arguments(c["arguments"])) for c in self.calls]
         stop = "tool_use" if self.stop == "end_turn" and uses else self.stop  # some say "stop" with calls
         cached = (self.usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
@@ -150,6 +153,12 @@ def arguments(text: str) -> dict[str, Any]:
         return json.loads(text) if text else {}
     except json.JSONDecodeError:
         return {}
+
+
+def rejects(code: int | str | None, why: str) -> bool:
+    """Whether an error is for what was asked. A 429 is, if the request alone is
+    over the rate limit: waiting does not help."""
+    return code in REJECTED or (code in (429, "rate_limit_exceeded") and "too large" in why.lower())
 
 
 def error_message(body: str) -> str:

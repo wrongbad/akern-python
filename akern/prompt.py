@@ -7,6 +7,8 @@ import sys
 from datetime import date
 from pathlib import Path
 
+from .session import Session
+
 GUIDE = """\
 # akern
 
@@ -24,7 +26,8 @@ Your context is {context}, one JSON message per line. Edit it like any file, to
 drop, shorten or rewrite what you no longer need: it is sent as it is each
 turn, once your last reply and what came of it are added. (So an edit that runs
 on as a job writes over what was added meanwhile.) Results end with its size as
-of that reply. A version that is rejected is undone, and you are told.
+of that reply. A version that is rejected is undone, and you are told. What each
+call printed stays in {calls}/ID.out, by its tool_use id.
 
 Before anything hard to undo or seen by others, unless you were asked to do
 exactly that, stop and ask: end your turn with the question. That covers
@@ -32,11 +35,11 @@ deleting what you did not create, `git reset --hard`, `git clean`, force
 pushes, any push, deploys and sending messages."""
 
 
-def system_prompt(context: Path, here: Path | None = None) -> str:
+def system_prompt(session: Session, here: Path | None = None) -> str:
     here = here or Path.cwd()
     akern = shlex.join([sys.executable, "-m", "akern"])
     parts = [
-        GUIDE.replace("{context}", str(context)),
+        GUIDE.replace("{context}", str(session.context)).replace("{calls}", str(session.dir / "calls")),
         f'`echo "a task" | {akern}` runs another agent like you, with none of your\n'
         "context; what it says is its result.",
     ]

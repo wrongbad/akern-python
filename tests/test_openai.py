@@ -17,6 +17,7 @@ from akern.events import (
     ChatMessage, Request, Result, Text, TextDelta, ToolResult, ToolUse, TurnEnd, Usage, assistant, user,
 )
 from akern.model import relay
+from akern.providers.openai import rejects
 from akern.tools import TOOLS
 
 
@@ -58,18 +59,27 @@ class Mock(BaseHTTPRequestHandler):
         scenario = self.path.strip("/").split("/")[0]
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
         Mock.requests[scenario] = (body, self.headers.get("Authorization", ""))
+        stream = STREAMS.get(scenario, TEXT)
         if scenario == "unauthorized":
             return self.plain(401, {"error": {"message": "Incorrect API key provided: sk-test", "code": "invalid_api_key"}})
         if scenario == "strerror":
             return self.plain(404, {"error": "model not found"})
         if scenario == "blind" and any(isinstance(m["content"], list) for m in body["messages"]):
             return self.plain(400, {"error": {"message": "this model cannot see"}})
+        if scenario.startswith("flood"):
+            if any(len(m["content"] or "") > 200_000 for m in body["messages"]):
+                kind = scenario.removeprefix("flood")
+                if kind == "stream":
+                    stream = [{"error": {"message": "too many tokens", "code": "context_length_exceeded"}}]
+                else:
+                    return self.plain(int(kind), {"error": {"message": "Request too large for m on tokens per min"}})
+            elif len(body["messages"]) == 2:
+                stream = [call(0, "c1", "shell", '{"command":"seq 100000"}'), chunk(finish="tool_calls")]
         if scenario == "picky":
             if "BAD" in [m["content"] for m in body["messages"]]:
                 return self.plain(400, {"error": {"message": "BAD is not allowed"}})
             if any(len(m["content"]) > 20_000 for m in body["messages"]):
                 return self.plain(400, {"error": {"message": "too long"}})
-        stream = STREAMS.get(scenario, TEXT)
         if scenario in ("cat", "add") and len(body["messages"]) == 2:  # the first turn: asks for an image
             [path] = re.findall(r"Your context is (\S+),", body["messages"][0]["content"])
             command = "cat shot.png" if scenario == "cat" else shlex.join([sys.executable, "-c", ADD, path])
@@ -222,6 +232,31 @@ def test_kernel_look(server, akern, tmp_path, how):
     assert asked["content"] == "what is in it?" and use["tool_calls"][0]["id"] == result["tool_call_id"] == "c1"
     assert image == {"role": "user", "content": [
         {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}]}
+
+
+@pytest.mark.parametrize("how", ["400", "429", "stream"])
+def test_kernel_flood(server, akern, tmp_path, how):
+    """More output than the model takes, however the server says so: it is cut, the
+    model hears why, and where all of it is; the session goes on."""
+    bot = akern(AKERN_PROVIDER="openai", AKERN_MODEL="m", OPENAI_API_KEY="k", OPENAI_BASE_URL=f"{server}/flood{how}")
+    bot.type("count")
+    bot.wait_for(lambda e: e["type"] == "run_end")
+    bot.type("and now?")
+    bot.wait_for(lambda e: e["type"] == "run_end" and e["run"] == 2)
+    bot.finish()
+    assert [r["reason"] for r in bot.of("run_end")] == ["done", "done"] and len(bot.of("reverted")) == 1
+    *_, use, result, told, answer, asked = Mock.requests[f"flood{how}"][0]["messages"]
+    output = tmp_path / "s.d/calls/c1.out"
+    assert result["content"].startswith("[exit 0]\n1\n2\n") and str(output) in result["content"]
+    assert len(result["content"]) < 2000 and output.read_text().endswith("100000\n")
+    assert told["content"].startswith("[your context was rejected: openai: ") and asked["content"] == "and now?"
+
+
+@pytest.mark.parametrize("code, why, rejected", [
+    (400, "", True), (429, "Rate limit reached", False), (429, "Request too large for m", True),
+    (401, "", False), (500, "", False), (None, "", False), ("context_length_exceeded", "", True)])
+def test_rejects(code, why, rejected):
+    assert rejects(code, why) is rejected
 
 
 def test_kernel_bad_image(server, akern):

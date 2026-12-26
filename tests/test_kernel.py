@@ -267,14 +267,14 @@ def test_big(akern):
     assert len(request["messages"]) == 3  # the last turn's: the question, the calls, their results
 
 
-def test_cut(akern):
+def test_long(akern):
+    """Long output is not cut here: whether it fits is for the provider to say."""
     bot = akern()
-    bot.type("!head -c 150000 /dev/zero | tr '\\0' x")
+    bot.type("!head -c 5000000 /dev/zero | tr '\\0' x")
     bot.wait_for(lambda e: e["type"] == "run_end")
     bot.finish()
-    result = text(bot.of("block")[0]["block"])
-    assert result.startswith("[exit 0; cut at 100000 of 150000 bytes, all of it in ")
-    assert result.endswith("\n" + "x" * 100000)
+    assert text(bot.of("block")[0]["block"]) == "[exit 0]\n" + "x" * 5_000_000
+    assert (bot.dir / "s.stdout").stat().st_size < 2000, "all of it was shown on the screen too"
 
 
 def test_image(akern, tmp_path):

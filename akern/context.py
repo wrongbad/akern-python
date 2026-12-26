@@ -25,7 +25,7 @@ CUT = 1000  # characters kept of a long text, when its request was rejected
 
 class Context:
     def __init__(self, session: Session):
-        self.path = session.context
+        self.session, self.path = session, session.context
         self.rejected = Path(f"{self.path}.rejected")
         messages = [e.message for e in session.history if isinstance(e, Message)]
         # Resuming: the file as the model left it, and what came after the last
@@ -60,13 +60,29 @@ class Context:
     def back(self) -> bool:
         """What was sent was rejected: goes back, if there is anything to go
         back to; what was rejected is kept beside the file."""
-        since = [cut(message, self.rejected) for message in self.since]
+        since = [self.cut(message) for message in self.since]
         if self.sent is not None and lines(self.sent) == lines(self.good + since):
             return False
         self.path.replace(self.rejected)
         self.path.write_bytes(lines(self.good + since))
         self.since, self.new = since, []
         return True
+
+    def cut(self, message: ChatMessage) -> ChatMessage:
+        """A message that came since, made small. It may be why the request was
+        rejected (a huge log, a bad image), so sent again as it was, it would be
+        rejected again. Long texts are cut and images left out, each with a note
+        of the file that has all of it."""
+        def short(block, whole):
+            if isinstance(block, Image):
+                return Text(text=f"[an image, left out: it is in {whole}]")
+            if isinstance(block, Text) and len(block.text) > 2 * CUT:
+                return Text(text=f"{block.text[:CUT]}\n[cut: {len(block.text)} characters, all of them in {whole}]")
+            if isinstance(block, ToolResult):
+                output = self.session.output(block.tool_use_id)
+                return block.model_copy(update={"content": [short(b, output) for b in block.content]})
+            return block
+        return message.model_copy(update={"content": [short(b, self.rejected) for b in message.content]})
 
 
 def lines(messages: list[ChatMessage]) -> bytes:
@@ -85,16 +101,3 @@ def parse(data: bytes) -> list[ChatMessage]:
                 raise ProviderError(f"context.jsonl, line {n}: {at + ': ' if at else ''}{why['msg']}",
                                     rejected=True) from None
     return messages
-
-
-def cut(message: ChatMessage, whole: Path) -> ChatMessage:
-    """The message, with its long texts, and its results', cut, and no images."""
-    def short(block):
-        if isinstance(block, Image):
-            return Text(text=f"[an image, left out: it is in {whole}]")
-        if isinstance(block, Text) and len(block.text) > 2 * CUT:
-            return Text(text=f"{block.text[:CUT]}\n[cut: {len(block.text)} characters, all of them in {whole}]")
-        if isinstance(block, ToolResult):
-            return block.model_copy(update={"content": [short(b) for b in block.content]})
-        return block
-    return message.model_copy(update={"content": [short(b) for b in message.content]})

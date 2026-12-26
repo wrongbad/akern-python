@@ -141,10 +141,12 @@ own memory and a meter, and let it decide the rest. There is one tool, and the
   message per line. It has a shell, so it can edit it: drop a long log, sum up
   what is finished. The next turn sends the file as it is. No compaction
   happens on its behalf, and the session file still has every message.
-- **Eyes.** `cat shot.png` shows it the image: PNG, JPEG, GIF or WebP, up to 3 MB
+- **Eyes.** `cat shot.png` shows it the image: PNG, JPEG, GIF or WebP
   ([`output.py`](akern/output.py)). It is in the context like any result, to
   prune once seen. (You can send one too: a `send` whose `content` has an
   `image` block.) Other output that is not text is only named, not shown.
+  Nothing is cut to a size chosen here: "a way back", below, is for what is too
+  much.
 - **A meter.** Each turn's results end with `[context: 48213 tokens]`, if the
   provider says.
 - **A way back.** A provider may reject what it is sent: a bad edit, or more
