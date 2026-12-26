@@ -1,12 +1,10 @@
-"""The system prompt: all of what the model is told, but for its one tool (tools.py)."""
+"""The system prompt, and the tool: all that the model is told."""
 
 import platform
 import sys
 from collections.abc import Iterator
 from datetime import date
 from pathlib import Path
-
-from .session import Session
 
 PROMPT = """\
 Agent harness: {readme}
@@ -34,13 +32,21 @@ System: {system}
 {notes}"""
 
 
-def system_prompt(session: Session) -> str:
+def notes(here: Path, top: Path) -> Iterator[str]:
+    """The project's AGENTS.md (or CLAUDE.md) files, from the top down to here."""
+    for d in reversed([here, *here.parents]):
+        file = d / "AGENTS.md" if (d / "AGENTS.md").is_file() else d / "CLAUDE.md"
+        if d.is_relative_to(top) and file.is_file() and (text := file.read_text().strip()):
+            yield f"\n# {file}\n\n{text}\n"
+
+
+def system_prompt(context: Path) -> str:
     here = Path.cwd()
     repo = next((d for d in [here, *here.parents] if (d / ".git").exists()), None)
     return PROMPT.format(
         readme=Path(__file__).resolve().parents[1] / "README.md",
         akern=Path(sys.executable).with_name("akern"),
-        context=session.context,
+        context=context,
         here=here,
         repo=repo or "none",
         date=date.today(),
@@ -49,9 +55,32 @@ def system_prompt(session: Session) -> str:
     )
 
 
-def notes(here: Path, top: Path) -> Iterator[str]:
-    """The project's AGENTS.md (or CLAUDE.md) files, from the top down to here."""
-    for d in reversed([here, *here.parents]):
-        file = d / "AGENTS.md" if (d / "AGENTS.md").is_file() else d / "CLAUDE.md"
-        if d.is_relative_to(top) and file.is_file() and (text := file.read_text().strip()):
-            yield f"\n# {file}\n\n{text}\n"
+def shell_tool(program: str) -> dict:
+    """The one tool, as the model is told of it."""
+    return {
+        "name": "shell",
+        "description": (
+            f"Run a command with {program}, in a fresh shell in the working directory. The "
+            "result's first line is [exit N], or [killed] if it was stopped; then stdout "
+            "and stderr, together. "
+            "If they are an image (PNG, JPEG, GIF or WebP), you see it: cat shot.png"
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "command": {
+                    "type": "string",
+                    "description": "The command line, as you would type it.",
+                },
+                "wait": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": (
+                        "Seconds to wait before it goes on as a job; 0 for at once. "
+                        "By default, until it ends."
+                    ),
+                },
+            },
+            "required": ["command"],
+        },
+    }

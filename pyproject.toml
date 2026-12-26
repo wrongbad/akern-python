@@ -1,16 +1,16 @@
 [project]
 name = "akern"
 version = "0.1.0"
-description = "An agent as a concurrent actor bus: a Python port of akern-bash"
+description = "An agent as a concurrent actor bus, in Python"
 readme = "README.md"
 requires-python = ">=3.14"
-dependencies = ["pydantic>=2.10", "httpx>=0.28", "anthropic>=2.25"]
+dependencies = ["httpx>=0.28", "anthropic>=2.25"]
 
 [project.scripts]
 akern = "akern.__main__:main"
 
 [dependency-groups]
-dev = ["pytest>=8", "pytest-xdist>=3"]
+dev = ["pytest>=8", "pytest-xdist>=3", "ruff>=0.14"]
 
 [build-system]
 requires = ["uv_build>=0.8"]
@@ -22,3 +22,7 @@ module-root = ""
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-n auto"
+
+[tool.ruff]
+line-length = 100
+extend-exclude = ["tests"]  # a repository of its own

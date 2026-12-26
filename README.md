@@ -1,7 +1,8 @@
-# akern, in Python
+# akern
 
 A small agent that keeps listening: talk to it while it works, and slow commands
-go on as jobs. [akern-bash](https://github.com/wrongbad/akern-bash) tells the story of the design.
+go on as jobs. This one is in Python; [akern-bash](https://github.com/wrongbad/akern-bash) is the same
+agent in bash, and explains the design step by step.
 
 ## Set up
 
@@ -40,8 +41,8 @@ It asks no one before it runs a command.
 
 ## Hack
 
-It is [about 2000 lines](akern), meant to be edited. What the model is told is
-[`prompt.py`](akern/prompt.py). For a new tool, put a command on your PATH, and name it in `AGENTS.md`.
+It is small, and meant to be edited: [`agent.py`](akern/agent.py) is the agent,
+[`__main__.py`](akern/__main__.py) the keyboard and the screen, and [`prompt.py`](akern/prompt.py) all that the model is told. For a new tool, put a command on your PATH, and name it in `AGENTS.md`.
 
 A **provider** is a file in [`akern/providers`](akern/providers) with one function. This one,
 `mix.py`, has Claude answer you, and a cheaper model do the legwork (`AKERN_PROVIDER=mix`, with
@@ -50,26 +51,27 @@ A **provider** is a file in [`akern/providers`](akern/providers) with one functi
 ```python
 from . import anthropic, openai
 
+
 async def stream(request):
-    you_spoke = request.messages[-1].content[0].type == "text"  # not a command's result
+    you_spoke = request["messages"][-1]["content"][0]["type"] == "text"  # not a command's result
     async for event in (anthropic if you_spoke else openai).stream(request):
         yield event
 ```
 
-Everything that happens is an [event](akern/events.py). An **actor** hears them all, and yields its
-own. This one stops a run at 50 turns, once it is in the `actors` list in [`__main__.py`](akern/__main__.py):
+Everything that happens is an event, a dict: see them in any session file. An **actor** is a function
+that hears them all, and can say its own. This one stops a run at 50 turns, once it is named in
+`bus.run(Screen().show, agent.hear)`, in [`__main__.py`](akern/__main__.py):
 
 ```python
-async def limit(bus):
-    async for event in bus:
-        if isinstance(event, TurnStart) and event.turn == 50:
-            yield Abort()
+async def limit(event):
+    if event["type"] == "turn_start" and event["turn"] == 50:
+        bus.say("abort")
 ```
 
 Its **context** is a file, `SESSION.d/context.jsonl`, one message per line, sent as it is each turn.
 You can edit it, and so can akern itself, to drop or shorten what is done with; quickly, as what is new
-is added when the next turn starts. If the provider rejects the result, it is undone. What each command
-printed stays in `SESSION.d/calls/ID.out`.
+is added when the next turn starts. If its next turn fails, whatever the reason, the context goes back
+to before it, once, and akern is told why. What each command printed stays in `SESSION.d/calls/ID.out`.
 
 A **subagent** is a command like any other: `echo "a task" | akern`.
 
@@ -83,5 +85,7 @@ jq -c 'select(.type == "tool_start") | .input.command' SESSION       # every com
 Then see what broke, with no key and no network:
 
 ```bash
-git submodule update --init && uv run pytest
+git submodule update --init
+AKERN=.venv/bin/akern uv run pytest     # the akern to test
+uv run ruff format                      # tidy up
 ```
