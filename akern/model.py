@@ -15,7 +15,7 @@ from .events import (
 from .kernel import Bus
 from .prompt import system_prompt
 from .session import Session
-from .tools import TOOLS
+from .tools import shell
 
 
 async def model(bus: Bus, session: Session) -> AsyncIterator[Event]:
@@ -45,8 +45,8 @@ async def ask(session: Session, context: Context, system: str) -> AsyncIterator[
     """The provider's turn, on the context as it now is. If that is rejected, the
     context goes back, and the model is told; if nothing changes, the run ends."""
     try:
-        request = Request(model=session.model, session=str(session.path), system=system,
-                          messages=answered(context.take()), tools=TOOLS)
+        request = Request(model=session.model, effort=session.effort, session=str(session.path), system=system,
+                          messages=answered(context.take()), tools=[shell(session.shell)])
         session.request.write_text(request.dump())
         async for event in providers.stream(session.provider, request):
             context.accepted()

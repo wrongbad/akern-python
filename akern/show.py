@@ -12,11 +12,12 @@ import json
 from typing import Any, TextIO
 
 from .events import (
-    Block, Error, Event, Exit, Hello, Job, Reverted, RunEnd, Send, TextDelta, ToolStart, TurnEnd,
+    Block, Error, Event, Exit, Hello, Job, Reverted, RunEnd, Send, TextDelta, Thinking, ToolStart, TurnEnd,
 )
 from .kernel import Bus
 
-BOLD, BLUE, GREEN, RED, YELLOW = 39, 34, 32, 31, 33
+BLUE, CYAN, GREEN, RED, YELLOW = 34, 36, 32, 31, 33
+END = 500  # characters shown of each end of a long output
 
 
 class Show:
@@ -41,7 +42,7 @@ class Show:
 
     def render(self, event: Event) -> str:
         if isinstance(event, TextDelta):
-            out = ("" if self.open else self.tag("agent:", BLUE)) + event.text
+            out = ("" if self.open else self.tag("agent", CYAN)) + event.text
             self.open, self.bol = True, event.text.endswith("\n")
         else:
             out = self.line(event)
@@ -54,17 +55,17 @@ class Show:
             out, self.prompt = "\n" + out, False
         # and a new one waits when the kernel starts, and when a run ends
         if isinstance(event, Hello | RunEnd) and self.typing:
-            out, self.prompt = out + self.tag("You:", BOLD), True
+            out, self.prompt = out + self.tag("you", BLUE), True
         return out
 
     def line(self, event: Event) -> str:
         match event:
             case Hello(session=session):
-                return self.tag("session", YELLOW) + session + "\n"
+                return self.tag("session", GREEN) + session + "\n"
             case Send() if self.typing:
                 self.prompt = False  # the terminal ended the line, with Enter
             case Send(content=content) if (text := said(content)):
-                return self.tag("You:", BOLD) + text + "\n"
+                return self.tag("you", BLUE) + text + "\n"
             case ToolStart(call=id, name=name, input=input):
                 self.calls[id] = command(name, input)
                 return self.tag("bash" if input.get("command") else name, GREEN) + self.calls[id] + "\n"
@@ -76,8 +77,12 @@ class Show:
                         + self.calls.get(id, result.name or id) + "\n" + self.output(result.text))
             case Reverted():
                 return self.tag("context", YELLOW) + "rejected; back to the last that was not\n"
+            case Thinking():
+                return self.tag("thinking", CYAN) + "\n"
             case TurnEnd(stop="aborted"):
                 return self.tag("stopped", YELLOW) + "\n"
+            case TurnEnd(stop="max_tokens" | "refusal" as stop):  # the reply is not whole
+                return self.tag("stopped", YELLOW) + stop + "\n"
             case RunEnd(reason=reason) if reason != "done":
                 return self.tag(reason, YELLOW) + "\n"
             case Error(message=message):
@@ -85,15 +90,14 @@ class Show:
         return ""
 
     def output(self, text: str) -> str:
-        """A result's output: its text after the [exit N] line, 10 lines at most,
-        and 500 characters of each."""
-        lines = text.split("\n")[1:]
-        if lines and lines[-1] == "":
-            lines.pop()
-        clipped = [line if len(line) <= 500 else line[:500] + " …" for line in lines[:10]]
-        shown = [(self.tag("output", GREEN) if n == 0 else " " * 7) + line + "\n" for n, line in enumerate(clipped)]
-        more = [f"       … {len(lines) - 10} more lines\n"] if len(lines) > 10 else []
-        return "".join(shown + more)
+        """A result's output: its text after the [exit N] line, or its first and
+        last END characters."""
+        text = text.partition("\n")[2].removesuffix("\n")
+        if not text:
+            return ""
+        if (more := len(text) - 2 * END) > 0:
+            text = f"{text[:END]}\n… {more} more characters …\n{text[-END:]}"
+        return self.tag("output", GREEN) + text.replace("\n", "\n       ") + "\n"
 
 
 def command(name: str, input: dict[str, Any]) -> str:

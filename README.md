@@ -42,7 +42,7 @@ async def tools(bus: Bus, session: Session) -> AsyncIterator[Event]:
         match event:
             case Message(source="assistant", message=message):
                 for use in message.tool_uses:
-                    yield ToolStart(call=use.id, name=use.name, input=use.input)
+                    yield ToolStart(call=use.id, name=use.name, input=use.input, pid=call.pid)
                     ...
             case Cancel(call=id) if id in running:
                 running[id].kill()
@@ -121,7 +121,8 @@ and a final `Result`; it knows nothing of being stopped
 
 **A process group per call.** Each call runs with `process_group=0`, so killing
 it is one `killpg`: everything it started goes, even what its parent left
-behind. No walking the process tree.
+behind. No walking the process tree. The model is told the group of a call that
+goes on as a job, and stops it itself: `kill -- -PID`.
 
 **Signals are events.** Ctrl-C, SIGTERM and SIGHUP say `exit`, and the kernel
 shuts down the way it always does: the tools kill their calls, the model stops
@@ -170,27 +171,48 @@ export OPENAI_API_KEY=sk-... AKERN_MODEL=gpt-5    # or AKERN_PROVIDER=echo
 akern [session]
 ```
 
+Or with Claude, through Claude Code, on its subscription; or by the API:
+
+```bash
+AKERN_PROVIDER=claude akern
+```
+
+```bash
+ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
+AKERN_PROVIDER=anthropic akern
+```
+
 Type, and it answers; type again while it works, and it reads you at its next
 step. `{"type":"send","content":"stop","when":"now"}` interrupts the model;
 `{"type":"abort"}` ends the run (`"jobs":true` kills jobs too). Ctrl-D ends
-once it is done. The session file is every event, one per line; the bash
+once it is done; it exits 1 if its last run ended in an error. The session file is every event, one per line; the bash
 version's [events.md](https://github.com/wrongbad/akern-bash/blob/main/docs/events.md) lists them.
 
 | Variable | |
 |---|---|
-| `AKERN_PROVIDER` | `openai` (default): any Chat Completions server, by `OPENAI_BASE_URL`; `echo`: echoes you, and runs shell commands for lines starting with `!` |
-| `AKERN_MODEL` | the model; else `OPENAI_MODEL` |
+| `AKERN_PROVIDER` | [`openai`](akern/providers/openai.py) (default): any Chat Completions server, by `OPENAI_BASE_URL`; [`anthropic`](akern/providers/anthropic.py): Anthropic's API; [`claude`](akern/providers/claude.py): the `claude` CLI on your PATH; [`echo`](akern/providers/echo.py): echoes you, and runs shell commands for lines starting with `!` |
+| `AKERN_MODEL` | the model; else, for `openai`, `OPENAI_MODEL`; for `anthropic`, `ANTHROPIC_MODEL` or `claude-opus-5-6`; for `claude`, what it picks |
+| `AKERN_EFFORT` | how hard it thinks, such as `low`, `medium` or `high`; else the provider's default |
+| `AKERN_SHELL` | what runs its commands, with `-c`: `bash`, if unset. The model is told which |
+
+To change one, quit, and run it again on the same session.
+
+A server that is busy, or cannot be reached, is asked again, up to 5 times over
+15 seconds, if it had said nothing yet.
+
+`anthropic` lets the API answer with another model when the one asked for
+declines (`fallbacks`). Since the model may edit its context, thinking from
+before an edit no longer holds; it is dropped, and the rest goes on.
 
 ## Tests
 
 From a clone:
 
 ```bash
+git submodule update --init
 uv run pytest
 ```
 
-About 20 seconds, in parallel, with no key and no network: the whole kernel
-as a person runs it, signals and all ([`test_kernel.py`](tests/test_kernel.py));
-actors alone, handed events one at a time with no kernel
-([`test_actors.py`](tests/test_actors.py)); and the OpenAI provider against a
-mock server ([`test_openai.py`](tests/test_openai.py)).
+About 20 seconds, in parallel, with no key and no network. They are
+[akern-tests](https://github.com/wrongbad/akern-tests), the same for every akern:
+strictly from outside, with a model they play themselves.

@@ -7,7 +7,6 @@ and the context, if its own file is gone, is every message in it.
     S.d/context.jsonl  the context: every message the model is sent, its to edit (context.py)
     S.d/request.json   the last request a provider was asked
     S.d/calls/ID.out   a call's stdout and stderr, all of it
-    S.d/calls/ID.pid   its process group, while it runs
 """
 
 import os
@@ -24,6 +23,8 @@ class Session:
     path: Path
     provider: str = "openai"
     model: str = ""
+    effort: str = ""
+    shell: str = "bash"
     history: list[Event] = field(init=False)  # what the file held when we started
 
     def __post_init__(self):
@@ -42,9 +43,6 @@ class Session:
         """Where a call's output goes. An id comes from a model: anything but
         letters, digits, _ and - becomes _."""
         return self.dir / "calls" / f"{re.sub(r'[^A-Za-z0-9_-]', '_', call)}.out"
-
-    def pid(self, call: str) -> Path:
-        return self.output(call).with_suffix(".pid")
 
     @property
     def context(self) -> Path:

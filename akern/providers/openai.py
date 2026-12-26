@@ -1,26 +1,27 @@
 """openai: a provider for OpenAI's Chat Completions API, or any server that
 speaks it (OPENAI_BASE_URL: Ollama, vLLM, OpenRouter, ...). Streams the reply.
 
-    AKERN_MODEL=gpt-5 OPENAI_API_KEY=sk-... akern     (the model: AKERN_MODEL, else OPENAI_MODEL)
+    AKERN_PROVIDER=openai AKERN_MODEL=gpt-5 OPENAI_API_KEY=sk-... akern
+
+The model is AKERN_MODEL, else OPENAI_MODEL; AKERN_EFFORT is its reasoning_effort.
 """
 
 import json
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
 
 from ..events import (
-    ChatMessage, ContentBlock, Event, Image, OtherBlock, Request, Result, Text, TextDelta, ToolResult, ToolUse,
-    Usage, assistant,
+    ChatMessage, ContentBlock, Event, Image, OtherBlock, Request, Result, Text, TextDelta, Thinking,
+    ToolResult, ToolUse, Usage, assistant,
 )
-from . import ProviderError
+from . import ProviderError, failed
 
 STOPS = {"stop": "end_turn", "tool_calls": "tool_use", "function_call": "tool_use",
          "length": "max_tokens", "content_filter": "refusal"}
-REJECTED = (400, 413, 422, "context_length_exceeded")  # the messages are at fault, or too many
 
 
 async def stream(request: Request) -> AsyncIterator[Event]:
@@ -32,15 +33,18 @@ async def stream(request: Request) -> AsyncIterator[Event]:
         raise ProviderError("openai: no model: set AKERN_MODEL or OPENAI_MODEL")
 
     reply = Reply()
-    async with httpx.AsyncClient(timeout=httpx.Timeout(30, read=None)) as client:
-        async with client.stream("POST", f"{base}/chat/completions", json=body(request, model),
-                                 headers={"Authorization": f"Bearer {key}"}) as response:
+    try:
+        async with (httpx.AsyncClient(timeout=httpx.Timeout(30, read=None)) as client,
+                    client.stream("POST", f"{base}/chat/completions", json=body(request, model),
+                                  headers={"Authorization": f"Bearer {key}"}) as response):
             if response.is_error:
                 why = error_message((await response.aread()).decode())
-                raise ProviderError(f"openai: {why}", rejected=rejects(response.status_code, why))
+                raise failed(f"openai: {why or f'HTTP {response.status_code}'}", response.status_code)
             async for line in response.aiter_lines():
-                if text := reply.read(line):
-                    yield TextDelta(text=text)
+                for event in reply.read(line):
+                    yield event
+    except httpx.TransportError as e:  # no connection, or it broke
+        raise ProviderError(f"openai: {e or type(e).__name__}", busy=True) from e
     yield reply.result()
 
 
@@ -54,7 +58,8 @@ def body(request: Request, model: str) -> dict[str, Any]:
     tools = [{"type": "function", "function": {"name": t["name"], "description": t["description"],
                                                "parameters": t["input_schema"]}} for t in request.tools]
     return {"model": model, "stream": True, "stream_options": {"include_usage": True},
-            "messages": messages, **({"tools": tools} if tools else {}), **request.params}
+            "messages": messages, **({"tools": tools} if tools else {}),
+            **({"reasoning_effort": request.effort} if request.effort else {})}
 
 
 def chat(message: ChatMessage) -> list[dict[str, Any]]:
@@ -93,20 +98,21 @@ class Reply:
     stop: str | None = None
     usage: dict[str, Any] = field(default_factory=dict)
     errors: str = ""  # what came that is not the stream: an error body, say
-    rejected: bool = False
+    code: int | str | None = None  # and its kind, if it says
+    thinking: bool = False
 
-    def read(self, line: str) -> str:
-        """Takes in one line of the stream; returns the text it adds."""
+    def read(self, line: str) -> Iterator[Event]:
+        """Takes in one line of the stream; yields what it has to show."""
         if line.startswith("data:"):
             data = line.removeprefix("data:").strip()
             try:
                 chunk = json.loads(data)
             except json.JSONDecodeError:  # [DONE]
-                return ""
+                return
             if error := chunk.get("error"):
-                self.errors += (why := error_message(json.dumps({"error": error})))
-                self.rejected = rejects(error.get("code") if isinstance(error, dict) else None, why)
-                return ""
+                self.errors += error_message(json.dumps({"error": error}))
+                self.code = (error.get("code") or error.get("type")) if isinstance(error, dict) else None
+                return
             if chunk.get("usage"):
                 self.usage = chunk["usage"]
             choice = (chunk.get("choices") or [{}])[0]
@@ -115,11 +121,14 @@ class Reply:
                 self.add(call)
             if reason := choice.get("finish_reason"):
                 self.stop = STOPS.get(reason, reason)
-            self.text += (text := delta.get("content") or "")
-            return text
-        if line and not line.startswith((":", "event:", "id:", "retry:")):
+            if (delta.get("reasoning_content") or delta.get("reasoning")) and not self.thinking:
+                self.thinking = True
+                yield Thinking()
+            if text := delta.get("content"):
+                self.text += text
+                yield TextDelta(text=text)
+        elif line and not line.startswith((":", "event:", "id:", "retry:")):
             self.errors += line + "\n"
-        return ""
 
     def add(self, delta: dict[str, Any]) -> None:
         """A piece of a call: by its index; without one, by its id, or the last."""
@@ -137,8 +146,7 @@ class Reply:
 
     def result(self) -> Result:
         if not self.stop:
-            raise ProviderError(f"openai: {error_message(self.errors) or 'the stream ended without a reply'}",
-                                rejected=self.rejected)
+            raise failed(f"openai: {error_message(self.errors) or 'the stream ended without a reply'}", self.code)
         uses = [ToolUse(id=c["id"], name=c["name"], input=arguments(c["arguments"])) for c in self.calls]
         stop = "tool_use" if self.stop == "end_turn" and uses else self.stop  # some say "stop" with calls
         cached = (self.usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
@@ -153,12 +161,6 @@ def arguments(text: str) -> dict[str, Any]:
         return json.loads(text) if text else {}
     except json.JSONDecodeError:
         return {}
-
-
-def rejects(code: int | str | None, why: str) -> bool:
-    """Whether an error is for what was asked. A 429 is, if the request alone is
-    over the rate limit: waiting does not help."""
-    return code in REJECTED or (code in (429, "rate_limit_exceeded") and "too large" in why.lower())
 
 
 def error_message(body: str) -> str:

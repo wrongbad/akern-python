@@ -252,6 +252,12 @@ class TurnStart(Event):
     turn: int
 
 
+class Thinking(Event):
+    """The model has started to think; what it thinks is not shown."""
+
+    type: Literal["thinking"] = "thinking"
+
+
 class TextDelta(Event):
     type: Literal["text_delta"] = "text_delta"
     text: str
@@ -280,6 +286,7 @@ class ToolStart(Event):
     call: str
     name: str
     input: dict[str, Any]
+    pid: int | None = None  # its process group; none if it is not run
 
 
 class Job(Event):
@@ -298,12 +305,12 @@ class Block(Event):
 
 
 class Request(Model):
-    model: str
+    model: str  # "": the provider's default
+    effort: str  # likewise
     session: str
     system: str
     messages: list[ChatMessage]
     tools: list[dict[str, Any]]
-    params: dict[str, Any] = {}
 
 
 class Result(Event):
