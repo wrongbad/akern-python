@@ -246,6 +246,13 @@ class Settled(Event):
 # The model.
 
 
+class System(Event):
+    """The system prompt, as this start of akern made it: what every request has."""
+
+    type: Literal["system"] = "system"
+    content: str
+
+
 class TurnStart(Event):
     type: Literal["turn_start"] = "turn_start"
     run: int

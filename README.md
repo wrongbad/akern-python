@@ -66,12 +66,18 @@ async def limit(bus):
             yield Abort()
 ```
 
+Its **context** is a file, `SESSION.d/context.jsonl`, one message per line, sent as it is each turn.
+You can edit it, and so can akern itself, to drop or shorten what is done with; quickly, as what is new
+is added when the next turn starts. If the provider rejects the result, it is undone. What each command
+printed stays in `SESSION.d/calls/ID.out`.
+
+A **subagent** is a command like any other: `echo "a task" | akern`.
+
 A **script** can type events too, and read them back from the session file:
 
 ```bash
 echo '{"type":"send","content":"stop, wrong file","when":"now"}'     # typed in: interrupts the model
 jq -c 'select(.type == "tool_start") | .input.command' SESSION       # every command it ran
-$EDITOR SESSION.d/context.jsonl                                      # what the model remembers
 ```
 
 Then see what broke, with no key and no network:

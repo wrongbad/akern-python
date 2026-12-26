@@ -10,7 +10,7 @@ from . import providers
 from .context import Context
 from .events import (
     ChatMessage, Continue, Error, Event, Message, Preempt, Request, Result, Reverted, RunStart,
-    Text, TextDelta, ToolResult, ToolUse, TurnEnd, TurnStart, assistant,
+    System, Text, TextDelta, ToolResult, ToolUse, TurnEnd, TurnStart, assistant,
 )
 from .kernel import Bus
 from .prompt import system_prompt
@@ -20,7 +20,8 @@ from .tools import shell
 
 async def model(bus: Bus, session: Session) -> AsyncIterator[Event]:
     context = Context(session)
-    system = system_prompt(session)
+    system = system_prompt(session)  # made once, at the start
+    yield System(content=system)
     run = turn = 0
     talking: asyncio.Task | None = None  # the turn in flight
     async for event in bus:
