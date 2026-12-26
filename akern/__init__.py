@@ -1,1 +1,1 @@
-"""akern: an agent as a concurrent actor bus. README.md tells how it is built."""
+"""akern: an agent as a concurrent actor bus. kernel.py is the bus."""
