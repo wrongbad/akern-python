@@ -25,7 +25,7 @@ def body(request) -> dict:
         "model": request["model"] or os.environ.get("ANTHROPIC_MODEL") or "claude-opus-5-6",
         "max_tokens": 64000,
         "system": request["system"],
-        "messages": request["messages"],
+        "messages": [{"role": m["role"], "content": m["content"]} for m in request["messages"]],
         "tools": request["tools"],
         # A thinking block holds only for the very conversation it was thought in,
         # and the model may edit that: what no longer holds is dropped, not refused.
@@ -86,7 +86,10 @@ async def ask(request):
     yield {
         "type": "result",
         "stop": message.stop_reason,
-        "content": said([b.to_dict() for b in message.content]),
+        "message": {
+            "role": "assistant",
+            "content": said([b.to_dict() for b in message.content]),
+        },
         "usage": used(message.usage.to_dict()),
         "limit": limits[model],
     }

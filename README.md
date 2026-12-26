@@ -44,7 +44,8 @@ It asks no one before it runs a command.
 It is small, and meant to be edited: [`agent.py`](akern/agent.py) is the agent,
 [`__main__.py`](akern/__main__.py) the keyboard and the screen, and [`prompt.py`](akern/prompt.py) all that the model is told. For a new tool, put a command on your PATH, and name it in `AGENTS.md`.
 
-A **provider** is a file in [`akern/providers`](akern/providers) with one function. This one,
+A **provider** is a file in [`akern/providers`](akern/providers) with one function, `stream`; whatever
+else that takes stays inside it, as in [`claude.py`](akern/providers/claude.py). This one,
 `mix.py`, has Claude answer you, and a cheaper model do the legwork (`AKERN_PROVIDER=mix`, with
 `OPENAI_MODEL` set and `AKERN_MODEL` not):
 
@@ -59,8 +60,8 @@ async def stream(request):
 ```
 
 Everything that happens is an event, a dict: see them in any session file. An **actor** is a function
-that hears them all, and can say its own. This one stops a run at 50 turns, once it is named in
-`bus.run(Screen().show, agent.hear)`, in [`__main__.py`](akern/__main__.py):
+that hears them all, and can say its own. This one stops a run at 50 turns, once it is in `serve()`, in
+[`__main__.py`](akern/__main__.py), and named in its `bus.run(Screen().show, agent.hear)`:
 
 ```python
 async def limit(event):

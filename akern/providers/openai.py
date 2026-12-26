@@ -57,6 +57,27 @@ def add(calls, piece):
     call["arguments"] += function.get("arguments") or ""
 
 
+def think(thoughts, delta):
+    """A piece of what it thinks, by the name its server has for that. All that came is
+    sent back the same way, even if empty: a model goes on from it after a call, and
+    some servers insist."""
+    for name in "reasoning_content", "reasoning":
+        if (piece := delta.get(name)) is not None:
+            thoughts[name] = thoughts.get(name, "") + piece
+    if (pieces := delta.get("reasoning_details")) is not None:  # OpenRouter's
+        details = thoughts.setdefault("reasoning_details", [])
+        for piece in pieces:
+            key = {"reasoning.text": "text", "reasoning.summary": "summary"}.get(piece.get("type"))
+            last = details[-1] if details else {}
+            if key and last.get("type") == piece["type"] and not last.get("signature"):
+                last[key] = (last.get(key) or "") + (piece.get(key) or "")
+                for name, value in piece.items():  # its signature comes last
+                    if last.get(name) is None:
+                        last[name] = value
+            else:  # a new one; or encrypted, which comes whole
+                details.append(piece)
+
+
 def arguments(text) -> dict:
     try:
         input = json.loads(text)
@@ -84,7 +105,11 @@ def chat(message) -> list:
     content = message["content"]
     results = [b for b in content if b["type"] == "tool_result"]
     if message["role"] == "assistant":
-        said = {"role": "assistant", "content": joined(content) or None}
+        said = {
+            "role": "assistant",
+            "content": joined(content) or None,
+            **message.get("openai", {}),
+        }
         if uses := [b for b in content if b["type"] == "tool_use"]:
             said["tool_calls"] = [
                 {
@@ -160,7 +185,8 @@ async def ask(request):
     headers = {"Authorization": f"Bearer {key}"} if key else {}  # a local server needs none
     model = request["model"] or os.environ.get("OPENAI_MODEL", "")
 
-    text, calls, stop, usage, thinking = "", [], None, {}, False
+    text, calls, stop, usage = "", [], None, {}
+    thoughts = {}
     # what came that is not the stream: an error body, say; and its kind, if it says
     errors, code = "", None
     try:
@@ -202,8 +228,9 @@ async def ask(request):
                     add(calls, piece)
                 if reason := choice.get("finish_reason"):
                     stop = STOPS.get(reason, reason)
-                if (delta.get("reasoning_content") or delta.get("reasoning")) and not thinking:
-                    thinking = True
+                quiet = not any(thoughts.values())
+                think(thoughts, delta)
+                if quiet and any(thoughts.values()):
                     yield {"type": "thinking"}
                 if said := delta.get("content"):
                     text += said
@@ -226,7 +253,7 @@ async def ask(request):
     yield {
         "type": "result",
         "stop": stop,
-        "content": content,
+        "message": {"role": "assistant", "content": content, "openai": thoughts},
         "usage": {
             "input": (usage.get("prompt_tokens") or 0) - cached,
             "cache_read": cached,

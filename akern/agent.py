@@ -18,8 +18,6 @@ import json
 import os
 import re
 import signal
-import sys
-import tempfile
 from contextlib import suppress
 from pathlib import Path
 
@@ -31,27 +29,13 @@ MODEL = os.environ.get("AKERN_MODEL", "")
 EFFORT = os.environ.get("AKERN_EFFORT", "")
 SHELL = os.environ.get("AKERN_SHELL") or "bash"
 GRACE = 2  # seconds from SIGTERM to SIGKILL
+HUGE = 10_000_000  # bytes of output: more than any context holds, so it is not even read
 IMAGES = {  # by how they begin
     "image/png": rb"\x89PNG\r\n\x1a\n",
     "image/jpeg": rb"\xff\xd8\xff",
     "image/gif": rb"GIF8[79]a",
     "image/webp": rb"(?s)RIFF....WEBP",
 }
-
-if sys.argv[1:]:
-    session = Path(sys.argv[1]).absolute()
-else:
-    session = Path(tempfile.mkstemp(prefix="akern-session-")[1])
-dir = Path(f"{session}.d")
-context = dir / "context.jsonl"
-good = dir / "context.jsonl.ok"
-failed = dir / "context.jsonl.failed"
-(dir / "calls").mkdir(parents=True, exist_ok=True)
-
-history = []  # the session, as it was when we started
-for line in session.read_bytes().split(b"\n") if session.exists() else []:
-    with suppress(ValueError):  # half a line, from a crash
-        history.append(json.loads(line))
 
 
 def dump(value) -> bytes:
@@ -61,7 +45,14 @@ def dump(value) -> bytes:
 class Bus:
     """Every event, in one order, to every actor. And the workers, which say theirs."""
 
-    def __init__(self):
+    def __init__(self, session: Path):
+        self.session = session
+        self.dir = Path(f"{session}.d")
+        (self.dir / "calls").mkdir(parents=True, exist_ok=True)
+        self.history = []  # the session, as it was when we started
+        for line in session.read_bytes().split(b"\n") if session.exists() else []:
+            with suppress(ValueError):  # half a line, from a crash
+                self.history.append(json.loads(line))
         self.events = asyncio.Queue()
         self.workers = asyncio.TaskGroup()  # a bug in one ends them all, and akern
 
@@ -70,7 +61,7 @@ class Bus:
 
     async def run(self, *actors):
         """Until exit."""
-        with session.open("ab", buffering=0) as log:
+        with self.session.open("ab", buffering=0) as log:
             while True:
                 event = await self.events.get()
                 log.write(dump(event) + b"\n")
@@ -78,9 +69,6 @@ class Bus:
                     await actor(event)
                 if event["type"] == "exit":
                     return
-
-
-bus = Bus()
 
 
 class Message:
@@ -105,16 +93,17 @@ class Call:
     """A command, in a session of its own: killing it kills all it started, and it has no
     terminal, where asking for a password would wait for good."""
 
-    def __init__(self, use):
+    def __init__(self, bus, use):
+        self.bus = bus
         self.id, self.name, self.input = use["id"], use["name"], use["input"]
         name = re.sub(r"[^A-Za-z0-9_-]", "_", self.id)  # an id comes from a model
-        self.output = dir / "calls" / f"{name}.out"
+        self.output = bus.dir / "calls" / f"{name}.out"
         self.patience = asyncio.timeout(None)  # when it is over, it goes on as a job
         self.process = None
         self.result = None  # its answer: what it printed, or a note
 
     def say(self, type, **fields):
-        bus.say(type, call=self.id, name=self.name, input=self.input, **fields)
+        self.bus.say(type, call=self.id, name=self.name, input=self.input, **fields)
 
     def answer(self, *content) -> dict:
         return {"type": "tool_result", "tool_use_id": self.id, "content": list(content)}
@@ -126,6 +115,8 @@ class Call:
     def printed(self, status) -> list:
         """What it printed, as the model sees it: text, all of it, or an image; anything
         else is only named."""
+        if (size := self.output.stat().st_size) > HUGE:
+            return [Message.text(f"[{status}]\n[{size} bytes, not shown. It is in {self.output}]")]
         data = self.output.read_bytes()
         for kind, magic in IMAGES.items():
             if re.match(magic, data):
@@ -189,7 +180,7 @@ class Call:
             status = "killed"
             if self.process:
                 await self.kill()
-        self.say("block", block=self.answer(*self.printed(status)))
+        self.say("block", block=self.answer(*self.printed(status)), output=str(self.output))
 
 
 class Context:
@@ -197,28 +188,38 @@ class Context:
     meanwhile loses none of it. A copy is kept after each turn that does not fail, and
     one that does goes back to it. Once: that uses it up."""
 
-    def __init__(self):
+    def __init__(self, bus):
+        self.bus = bus
+        self.file = bus.dir / "context.jsonl"
+        self.good = bus.dir / "context.jsonl.ok"
+        self.failed = bus.dir / "context.jsonl.failed"
         self.new = []
-        for event in history:
+        for event in bus.history:
             if event["type"] == "message":
                 self.new.append(event["message"])
-            elif event["type"] == "turn_start" and context.exists():
+            elif event["type"] == "turn_start" and self.file.exists():
                 self.new = []  # they are in the file
         if self.new:
             self.interrupt(self.new[-1])
 
+    @staticmethod
+    def meter(turn_end) -> str:
+        """How full it is, if the provider said."""
+        used, limit = sum((turn_end.get("usage") or {}).values()), turn_end.get("limit")
+        return f"context: {used}{f' of {limit}' if limit else ''} tokens" if used else ""
+
     def interrupt(self, message):
         """Answers its calls, which will get no other answer: APIs require one."""
         note = Message.text("[interrupted: its result is not here]")
-        if answers := [Call(use).answer(note) for use in Message.uses(message)]:
+        if answers := [Call(self.bus, use).answer(note) for use in Message.uses(message)]:
             self.new.append({"role": "user", "content": answers})
 
     def take(self) -> list:
         """The messages to send."""
-        lines = context.read_bytes().splitlines() if context.exists() else []
+        lines = self.file.read_bytes().splitlines() if self.file.exists() else []
         lines += map(dump, self.new)
         self.new = []
-        context.write_bytes(b"\n".join([*lines, b""]))
+        self.file.write_bytes(b"\n".join([*lines, b""]))
         messages = [json.loads(line) for line in lines]
         for message in messages:
             message["content"] = Message.blocks(message["content"])
@@ -228,12 +229,12 @@ class Context:
         return messages
 
     def keep(self):
-        good.write_bytes(context.read_bytes() + b"\n".join([*map(dump, self.new), b""]))
+        self.good.write_bytes(self.file.read_bytes() + b"\n".join([*map(dump, self.new), b""]))
 
     def go_back(self):
-        context.replace(failed)
-        good.replace(context)
-        self.interrupt(json.loads(context.read_bytes().splitlines()[-1]))
+        self.file.replace(self.failed)
+        self.good.replace(self.file)
+        self.interrupt(json.loads(self.file.read_bytes().splitlines()[-1]))
 
 
 class Agent:
@@ -241,19 +242,22 @@ class Agent:
     its calls' results, and what waits. A message never waits for a call: one still
     running is answered by a note, and goes on as a job."""
 
-    def __init__(self):
-        self.context = Context()
-        self.system = system_prompt(context)
+    def __init__(self, bus):
+        self.bus = bus
+        self.context = Context(bus)
+        self.system = system_prompt(self.context.file)
         self.sent = []  # what waits to go in: what was typed,
         self.news = []  # and jobs' late results
         self.calls = {}  # the calls of the last turn, by id, in order
         self.jobs = {}  # calls answered by a note, that still run
         self.talking = None  # the model's turn, while it lasts
         self.turns = 0  # of this run
-        self.used = 0  # tokens in the context
-        self.limit = None  # and how many it holds, if the provider knows
+        self.meter = ""  # how full the context was, after the model's last reply
+        for event in bus.history:
+            if event["type"] == "turn_end":
+                self.meter = Context.meter(event) or self.meter
         self.running = self.aborted = self.failed = self.eof = False
-        bus.say("hello", session=str(session), provider=PROVIDER, model=MODEL)
+        bus.say("hello", session=str(bus.session), provider=PROVIDER, model=MODEL)
         bus.say("system", content=self.system)
 
     def pending(self) -> list:
@@ -261,39 +265,40 @@ class Agent:
 
     async def talk(self):
         """Worker: the model's turn. Stopped, it keeps the text it had so far, and no calls."""
-        said, stop, content, usage, limit = "", "error", [], {}, None
+        said, stop, usage, limit = "", "error", {}, None
+        message = {"role": "assistant", "content": []}
         try:
             provider = importlib.import_module(f"akern.providers.{PROVIDER}")
             request = {
                 "model": MODEL,
                 "effort": EFFORT,
-                "session": str(session),
+                "session": str(self.bus.session),
                 "system": self.system,
                 "messages": self.context.take(),
                 "tools": [shell_tool(SHELL)],
             }
-            (dir / "request.json").write_bytes(dump(request))
+            (self.bus.dir / "request.json").write_bytes(dump(request))
             async for event in provider.stream(request):
                 if event["type"] == "result":
-                    stop, content = event["stop"], event["content"]
+                    stop, message = event["stop"], event["message"]
                     usage, limit = event.get("usage", {}), event.get("limit")
                 else:
                     said += event.get("text", "")
-                    bus.say(**event)
+                    self.bus.say(**event)
         except asyncio.CancelledError:
-            stop, content = "aborted", [Message.text(said)] if said else []
-        except Exception as e:
+            stop, message["content"] = "aborted", [Message.text(said)] if said else []
+        except Exception as e:  # noqa: BLE001 - whatever is wrong, the context goes back
             why = str(e) if isinstance(e, providers.ProviderError) else repr(e)
-            bus.say("error", where="provider", message=why)
-            if good.exists():
+            self.bus.say("error", where="provider", message=why)
+            if self.context.good.exists():
                 self.context.go_back()
-                note = f"The context is back to before it; what failed is in {failed}"
-                bus.say("send", content=f"[your next turn failed: {why}. {note}]")
+                note = f"The context is back to before it; what failed is in {self.context.failed}"
+                self.bus.say("send", content=f"[your next turn failed: {why}. {note}]")
         if stop != "tool_use":
-            content = [b for b in content if b["type"] != "tool_use"]
-        if content:
-            bus.say("message", message={"role": "assistant", "content": content})
-        bus.say("turn_end", stop=stop, usage=usage, limit=limit)
+            message["content"] = [b for b in message["content"] if b["type"] != "tool_use"]
+        if message["content"]:
+            self.bus.say("message", message=message)
+        self.bus.say("turn_end", stop=stop, usage=usage, limit=limit)
 
     def go_on(self):
         if pending := self.pending():
@@ -303,31 +308,33 @@ class Agent:
             return
         if not self.running and (self.sent or self.news):
             self.running, self.aborted, self.turns = True, False, 0
-            bus.say("run_start")
-        due = [call.result for call in self.calls.values()]
+            self.bus.say("run_start")
+        results = [call.result for call in self.calls.values()]
         self.calls = {}
-        if due and self.used:
-            of = f" of {self.limit}" if self.limit else ""
-            due[-1]["content"].append(Message.text(f"[context: {self.used}{of} tokens]"))
+        due = [*results]
         if not self.aborted:
             due += self.sent + self.news
             self.sent, self.news = [], []
+        if self.meter and results:
+            results[-1]["content"].append(Message.text(f"[{self.meter}]"))
+        elif self.meter and due:
+            due.insert(0, Message.text(f"[{self.meter}]"))
         if due:
             message = {"role": "user", "content": due}
             self.context.new.append(message)
-            bus.say("message", message=message)
+            self.bus.say("message", message=message)
         if due and not self.aborted:
             self.turns += 1
-            bus.say("turn_start", turn=self.turns)
+            self.bus.say("turn_start", turn=self.turns)
             # at once: stopped right away, it still says its last
-            self.talking = bus.workers.create_task(self.talk(), eager_start=True)
+            self.talking = self.bus.workers.create_task(self.talk(), eager_start=True)
         elif self.running:
             self.failed = self.failed and not self.aborted
             reason = "aborted" if self.aborted else "error" if self.failed else "done"
-            bus.say("run_end", reason=reason)
+            self.bus.say("run_end", reason=reason)
             self.running = self.aborted = False  # and if more is due, hearing that goes on
         elif self.eof and not self.jobs:
-            bus.say("exit")
+            self.bus.say("exit")
 
     async def hear(self, event):
         """Hears an event; then goes on, if there is anything to go on with."""
@@ -350,14 +357,13 @@ class Agent:
             case {"type": "message", "message": {"role": "assistant"} as message}:
                 self.context.new.append(message)
                 for use in Message.uses(message):
-                    call = self.calls[use["id"]] = Call(use)
-                    call.task = bus.workers.create_task(call.live(), eager_start=True)
+                    call = self.calls[use["id"]] = Call(self.bus, use)
+                    call.task = self.bus.workers.create_task(call.live(), eager_start=True)
                     if self.aborted:  # asked for before it was stopped
                         call.task.cancel()
-            case {"type": "turn_end", "stop": stop, "usage": usage}:
+            case {"type": "turn_end", "stop": stop}:
                 self.talking, self.failed = None, stop == "error"
-                self.used = sum(usage.values()) or self.used
-                self.limit = event["limit"] or self.limit
+                self.meter = Context.meter(event) or self.meter
                 if not self.failed:
                     self.context.keep()
             case {"type": "job", "call": id, "block": note}:

@@ -1,10 +1,15 @@
 """Providers: a provider is asked a Request, and streams one turn of a model's
 answer, as dicts: to show as they come, {"type": "text_delta", "text": ...} and
-{"type": "thinking"}; and last, {"type": "result", "stop": ..., "content": [...],
+{"type": "thinking"}; and last, {"type": "result", "stop": ...,
+"message": {"role": "assistant", "content": [...]},
 "usage": {"input": ..., "output": ..., "cache_read": ..., "cache_write": ...},
 "limit": the tokens its context holds, if it knows}.
 The request is a dict too: model, effort ("" for its own default), session,
 system, messages and tools, the last two as Anthropic's API has them.
+
+A provider may add a field of its own to its message, named after itself, with whatever
+it wants back in later requests. So it takes only what it knows from a message: role,
+content, and its own field, as others may be there from other providers.
 
 AKERN_PROVIDER=NAME runs NAME.py, here: a module with
 

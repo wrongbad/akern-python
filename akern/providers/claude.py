@@ -6,14 +6,23 @@ so on its user's Claude subscription. It never touches Claude Code's credentials
 AKERN_MODEL is an alias (fable, opus, sonnet, haiku) or an id, else claude picks;
 AKERN_EFFORT is its --effort.
 
+Why so much code: claude is a program for people, not an API, but it is the way to
+use Claude on a subscription, which costs far less. It finds a conversation's prompt
+cache only from its own last request, so a new claude for each turn would pay for the
+whole conversation again each time. So one is kept from turn to turn, and what the
+kernel sees is still one function, stream(request); all that is odd stays in here:
+
+    Claude.start    runs it, in its JSON mode, with none of its own tools
+    Claude.lines    reads what it says, and answers what it asks over MCP (below)
+    Claude.turn     tells it what is new, and turns its reply into a provider's events
+    Claude.holds    whether a request goes on from what it has already heard
+    stream          keeps it if so; if not (a changed context, an interrupted turn),
+                    starts a new one, and tells it all of the conversation
+
 Claude Code's own tools, settings, CLAUDE.md, memory and skills are off. akern's
 tool is an MCP server that this module plays on claude's stdin and stdout: when
 the model calls it, the turn ends with the calls, and claude waits; the results,
 in the next turn's request, answer them.
-
-One claude is kept from turn to turn, as it finds a conversation's prompt cache
-only from its own last request. When the request does not go on from what it holds
-(a changed context, an interrupted turn), a new one is started, and told all of it.
 """
 
 import asyncio
@@ -25,7 +34,9 @@ from pathlib import Path
 from . import ProviderError
 from .anthropic import said, used
 
-PREFIX = "mcp__akern__"  # what claude puts before our tools' names
+# claude calls an MCP tool mcp__SERVER__TOOL: ours have this before their names in all
+# that it is told, and not in what the kernel sees.
+PREFIX = "mcp__akern__"
 ARGS = [
     "-p",
     "--input-format",
@@ -62,7 +73,7 @@ KEPT = (
     "CLAUDE_CODE_USE_FOUNDRY",
 )  # of its variables: the rest may be those of a Claude Code we run in
 
-kept: "Claude | None" = None  # the one that waits for the next turn
+kept: Claude | None = None  # the one that waits for the next turn: a request says nothing of it
 
 
 def setup(request) -> tuple:
@@ -75,7 +86,10 @@ def named_block(block: dict, name) -> dict:
 
 
 def named(message: dict, name) -> dict:
-    return {**message, "content": [named_block(b, name) for b in message["content"]]}
+    return {
+        "role": message["role"],
+        "content": [named_block(b, name) for b in message["content"]],
+    }
 
 
 def mcp(block: dict) -> dict:
@@ -100,10 +114,10 @@ class Claude:
         self.setup = setup(request)
         self.request = request
         self.held: list[dict] = []  # the conversation, as it has it
-        self.asked: dict[
-            str, dict
-        ] = {}  # its request for each call that has no result yet, by tool_use id
-        self.results: dict[str, dict] = {}  # and the results it has not asked for yet
+        # By tool_use id: its request for each call that has no result yet, and the
+        # results it has not asked for yet. Which of the two comes first varies.
+        self.asked: dict[str, dict] = {}
+        self.results: dict[str, dict] = {}
         self.limit = None  # the tokens its context holds, once it has said
         self.errors = Path(f"{request['session']}.d/claude.err")
 
@@ -153,7 +167,8 @@ class Claude:
         )
 
     def holds(self, request, messages) -> bool:
-        """Whether the request goes on from what it has: with one message more."""
+        """Whether the request goes on from what it has: with one message more. If the
+        model has edited its context, it does not, and that costs the cache once."""
         return (
             self.process.returncode is None
             and setup(request) == self.setup
@@ -287,13 +302,14 @@ class Claude:
                 case {"type": "result"}:  # its turn is over
                     break
         reply = said([named_block(b, lambda name: name.removeprefix(PREFIX)) for b in content])
+        message = {"role": "assistant", "content": reply}
         if reply:
-            messages = [*messages, named({"role": "assistant", "content": reply}, PREFIX.__add__)]
+            messages = [*messages, named(message, PREFIX.__add__)]
         self.held = messages
         yield {
             "type": "result",
             "stop": stop or "end_turn",
-            "content": reply,
+            "message": message,
             "usage": used(usage),
             "limit": self.limit,
         }

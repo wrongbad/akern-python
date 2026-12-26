@@ -11,33 +11,32 @@ once it is done; Ctrl-C at once, and the session goes on when run again, with
 other settings if you like. Exits 1 if its last run ended in an error.
 """
 
-import sys
-
-if {"-h", "--help"} & set(sys.argv[1:]):  # before a session is made (agent.py)
-    print(__doc__.strip())
-    raise SystemExit
-
 import asyncio
 import json
 import os
 import signal
+import sys
+import tempfile
 import termios
 import threading
 from contextlib import suppress
+from pathlib import Path
 
-from .agent import Agent, Message, bus, history
+from .agent import Agent, Bus, Context, Message
 
 TYPING = sys.stdin.isatty()  # a person is: the terminal shows what they type
 COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
 BLUE, CYAN, GREEN, RED, YELLOW = 34, 36, 32, 31, 33
-END = 500  # characters shown of each end of a long output
+LINES, CHARS = 3, 200  # shown of each end of a long output, whichever is less
 
 
 class Keyboard:
     """What is typed."""
 
-    @staticmethod
-    def typed(line):
+    def __init__(self, bus):
+        self.bus = bus
+
+    def typed(self, line):
         """A plain line is a send; one that starts with { is an event, as it is."""
         if isinstance(line, bytes):
             line = line.decode(errors="replace").rstrip("\n")
@@ -49,18 +48,17 @@ class Keyboard:
                 event = {}
         match event:
             case {"type": "send", "content": str() | [{"type": str()}, *_]} if event["content"]:
-                bus.say(**event)
+                self.bus.say(**event)
             case {"type": "abort" | "exit"}:
-                bus.say(**event)
+                self.bus.say(**event)
             case _ if line:
-                bus.say("error", where="command", message="not a command: " + line[:200])
+                self.bus.say("error", where="command", message="not a command: " + line[:200])
 
-    @staticmethod
-    def edited():
+    def edited(self):
         """Edited as in a shell: up brings back what was typed before, in this session."""
         import readline
 
-        for event in history:
+        for event in self.bus.history:
             if event["type"] == "send" and isinstance(event["content"], str):
                 readline.add_history(event["content"])
         with suppress(EOFError):
@@ -70,12 +68,13 @@ class Keyboard:
     def read(self, loop):
         """In a thread, as it waits: each line, then eof."""
         with suppress(RuntimeError):  # the loop has closed
-            with suppress(OSError):  # the terminal has gone
-                # raw, so no lock is held at exit
-                piped = open(0, "rb", buffering=0, closefd=False)
+            with (
+                suppress(OSError),  # the terminal has gone
+                open(0, "rb", buffering=0, closefd=False) as piped,  # raw: no lock held at exit
+            ):
                 for line in self.edited() if TYPING else piped:
                     loop.call_soon_threadsafe(self.typed, line)
-            loop.call_soon_threadsafe(bus.say, "eof")
+            loop.call_soon_threadsafe(self.bus.say, "eof")
 
 
 class Screen:
@@ -100,20 +99,26 @@ class Screen:
                 return self.tag("bash", GREEN) + input["command"] + "\n"
             case {"type": "job", "input": input}:
                 return self.tag("background", GREEN) + input["command"] + "\n"
-            case {"type": "block", "name": name, "input": input, "block": block}:
+            case {"type": "block", "name": name, "input": input, "block": block, "output": file}:
                 status, _, out = block["content"][0]["text"].partition("\n")
                 status, out = status.strip("[]"), out.removesuffix("\n")
                 ended = self.tag(status, GREEN if status == "exit 0" else RED)
                 ended += f"{input.get('command') or name}\n"
                 if not out:
                     return ended
-                if (more := len(out) - 2 * END) > 0:
-                    out = f"{out[:END]}\n… {more} more characters …\n{out[-END:]}"
-                return ended + self.tag("output", GREEN) + out.replace("\n", "\n       ") + "\n"
+                lines = out.split("\n")
+                head, tail = "\n".join(lines[:LINES])[:CHARS], "\n".join(lines[-LINES:])[-CHARS:]
+                more = len(out) - len(head) - len(tail)
+                parts = [head, tail] if more > 1 else [out]  # 1 is just a line's end
+                cut = self.tag(f"... {more} more characters in {file}", YELLOW).rstrip()
+                out = f"\n{cut}\n       ".join(p.replace("\n", "\n       ") for p in parts)
+                return ended + self.tag("output", GREEN) + out + "\n"
             case {"type": "thinking"}:
                 return self.tag("thinking", CYAN) + "\n"
             case {"type": "turn_end", "stop": "aborted" | "max_tokens" | "refusal" as stop}:
                 return self.tag("stopped", YELLOW) + (stop if stop != "aborted" else "") + "\n"
+            case {"type": "turn_end", "stop": "end_turn"} if meter := Context.meter(event):
+                return self.tag(meter, CYAN).rstrip() + "\n"
             case {"type": "run_end", "reason": "aborted" | "error" as reason}:
                 return self.tag(reason, YELLOW) + "\n"
             case {"type": "retry", "seconds": seconds, "message": message}:
@@ -146,7 +151,8 @@ class Screen:
                 print(out, end="", flush=True)
 
 
-async def serve():
+async def serve(session: Path):
+    bus = Bus(session)
     status = 0
 
     def interrupted(sig):  # an exit like any other; twice, at once
@@ -159,17 +165,24 @@ async def serve():
     loop = asyncio.get_running_loop()
     for sig in signal.SIGINT, signal.SIGTERM, signal.SIGHUP:
         loop.add_signal_handler(sig, interrupted, sig)
-    threading.Thread(target=Keyboard().read, args=[loop], daemon=True).start()
+    threading.Thread(target=Keyboard(bus).read, args=[loop], daemon=True).start()
     async with bus.workers:
-        agent = Agent()
+        agent = Agent(bus)
         await bus.run(Screen().show, agent.hear)
         sys.exit(status or int(agent.failed))  # which cancels the workers that are left
 
 
 def main():
+    if {"-h", "--help"} & set(sys.argv[1:]):
+        print(__doc__.strip())
+        return
+    if sys.argv[1:]:
+        session = Path(sys.argv[1]).absolute()
+    else:
+        session = Path(tempfile.mkstemp(prefix="akern-session-")[1])
     was = termios.tcgetattr(0) if TYPING else None
     try:
-        asyncio.run(serve())
+        asyncio.run(serve(session))
     finally:
         if was:  # we may end while a line is being edited
             termios.tcsetattr(0, termios.TCSANOW, was)
