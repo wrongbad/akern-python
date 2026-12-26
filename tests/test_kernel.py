@@ -1,6 +1,7 @@
 """The whole kernel, as a person runs it: the echo provider, stdin a pipe."""
 
 import json
+import random
 import shlex
 import signal
 import sys
@@ -207,7 +208,8 @@ def test_signal(badbot, sig):
     """A signal to the kernel's group, as a terminal sends it: everything ends,
     and the session goes on when run again, its unfinished call answered."""
     bot = badbot()
-    bot.type(call(command="sleep 36", wait=600))
+    sleep = f"sleep 36.{random.randrange(10**6):06d}"  # its own: other tests run beside it
+    bot.type(call(command=sleep, wait=600))
     start = bot.wait_for(lambda e: e["type"] == "tool_start")
     time.sleep(0.3)  # the call has started
     t0 = time.monotonic()
@@ -215,7 +217,7 @@ def test_signal(badbot, sig):
     assert bot.process.wait(5) == 128 + sig
     assert time.monotonic() - t0 < 3, "took too long to end"
     until(lambda: group_empty(bot.process.pid), 2, "the kernel's group is not empty")
-    assert not any("sleep 36" in line for line in ps()), "the call still runs"
+    assert not any(sleep in line for line in ps()), "the call still runs"
 
     bot = badbot()  # resumed: the unfinished call is answered
     bot.type("hi")
@@ -246,6 +248,8 @@ def test_big(badbot):
     assert all(text(b["block"]) == "[exit 0]\n" + "x" * 90000 for b in blocks)
     [results] = [m for m in bot.of("message") if m["source"] == "results"]
     assert len(results["message"]["content"]) == 6
+    request = json.loads((bot.session.parent / "s.d/request.json").read_text())
+    assert len(request["messages"]) == 3  # the last turn's: the question, the calls, their results
 
 
 def test_cut(badbot):
@@ -270,3 +274,24 @@ def test_subagent(badbot, tmp_path):
     assert [r["reason"] for r in sub if r["type"] == "run_end"] == ["done"]
     [news] = [m for m in bot.of("message") if m["source"] != "assistant" and "[the job" in text(m["message"]["content"])]
     assert "[exit 0]" in text(news["message"]["content"]) and "echo: say hi" in text(news["message"]["content"])
+
+
+def test_ids(badbot, tmp_path):
+    """Tool ids come from a model: as file names they are made safe; as data, kept.
+    (A command line is any event: here, the assistant message a provider would say.)"""
+    bot = badbot()
+    one, up, slow, unknown = "$(touch pwned1)", "../x", "`touch pwned2`", "$(touch pwned3)"
+    uses = [{"type": "tool_use", "id": id, "name": "shell", "input": {"command": command}}
+            for id, command in [(one, "echo one"), (up, "echo two"), (slow, "sleep 39")]]
+    bot.type(json.dumps({"type": "message", "source": "assistant", "run": 1,
+                         "message": {"role": "assistant", "content": uses}}))
+    bot.wait_for(lambda e: e["type"] == "tool_start" and e["call"] == slow)
+    until(lambda: len(bot.of("block")) == 2, 10, "the quick calls did not end")
+    bot.type(json.dumps({"type": "cancel", "call": slow}), json.dumps({"type": "cancel", "call": unknown}))
+    bot.wait_for(lambda e: e["type"] == "block" and e["call"] == slow)
+    bot.finish()
+    assert {b["call"]: b["block"]["status"] for b in bot.of("block")} == {one: "exit 0", up: "exit 0", slow: "killed"}
+    assert (tmp_path / "s.d/calls/___x.out").read_text() == "two\n"
+    assert not (tmp_path / "s.d/x.out").exists() and not (tmp_path / "x.out").exists()
+    assert [p for p in tmp_path.rglob("*.out") if p.parent != tmp_path / "s.d/calls"] == []
+    assert not list(tmp_path.rglob("pwned*"))
