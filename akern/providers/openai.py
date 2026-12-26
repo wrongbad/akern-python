@@ -1,7 +1,7 @@
 """openai: a provider for OpenAI's Chat Completions API, or any server that
 speaks it (OPENAI_BASE_URL: Ollama, vLLM, OpenRouter, ...). Streams the reply.
 
-    BADBOT_MODEL=gpt-5 OPENAI_API_KEY=sk-... badbot     (the model: BADBOT_MODEL, else OPENAI_MODEL)
+    AKERN_MODEL=gpt-5 OPENAI_API_KEY=sk-... akern     (the model: AKERN_MODEL, else OPENAI_MODEL)
 """
 
 import json
@@ -27,7 +27,7 @@ async def stream(request: Request) -> AsyncIterator[Event]:
     if base.startswith("https://api.openai.com/") and not key:
         raise ProviderError("openai: OPENAI_API_KEY is not set")
     if not (model := request.model or os.environ.get("OPENAI_MODEL", "")):
-        raise ProviderError("openai: no model: set BADBOT_MODEL or OPENAI_MODEL")
+        raise ProviderError("openai: no model: set AKERN_MODEL or OPENAI_MODEL")
 
     reply = Reply()
     async with httpx.AsyncClient(timeout=httpx.Timeout(30, read=None)) as client:

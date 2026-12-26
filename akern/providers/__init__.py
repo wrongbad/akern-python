@@ -2,7 +2,7 @@
 answer: events to show (text_delta, error, ...) as they come, and last, its
 Result: the assistant message, and why it stopped.
 
-BADBOT_PROVIDER=NAME runs NAME.py, here: a module with
+AKERN_PROVIDER=NAME runs NAME.py, here: a module with
 
     async def stream(request: Request) -> AsyncIterator[Event]
 

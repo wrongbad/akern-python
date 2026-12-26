@@ -9,12 +9,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from badbot import providers
-from badbot.events import (
+from akern import providers
+from akern.events import (
     Request, Result, Text, TextDelta, ToolResult, ToolUse, TurnEnd, Usage, assistant, user,
 )
-from badbot.model import relay
-from badbot.tools import TOOLS
+from akern.model import relay
+from akern.tools import TOOLS
 
 
 def chunk(delta=None, finish=None):
@@ -197,8 +197,8 @@ def test_stopped(server, monkeypatch):
     assert end == TurnEnd(run=1, turn=1, stop="aborted")
 
 
-def test_kernel(server, badbot):
-    bot = badbot(BADBOT_PROVIDER="openai", BADBOT_MODEL="test-model", OPENAI_API_KEY="sk-test",
+def test_kernel(server, akern):
+    bot = akern(AKERN_PROVIDER="openai", AKERN_MODEL="test-model", OPENAI_API_KEY="sk-test",
                  OPENAI_BASE_URL=f"{server}/text")
     bot.type("hi")
     end = bot.wait_for(lambda e: e["type"] == "run_end")

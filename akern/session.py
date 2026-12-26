@@ -32,7 +32,7 @@ class Session:
 
     @classmethod
     def new(cls, **kwargs) -> "Session":
-        fd, path = tempfile.mkstemp(prefix="badbot-session-")
+        fd, path = tempfile.mkstemp(prefix="akern-session-")
         os.close(fd)
         return cls(Path(path), **kwargs)
 

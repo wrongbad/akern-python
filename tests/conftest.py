@@ -63,13 +63,13 @@ def group_empty(pgid: int) -> bool:
         return True
 
 
-class Badbot:
+class Akern:
     def __init__(self, dir: Path, session: str = "s", **env: str):
         self.dir, self.session = dir, dir / session
         self.process = subprocess.Popen(
-            [sys.executable, "-m", "badbot", str(self.session)], cwd=dir, start_new_session=True,
+            [sys.executable, "-m", "akern", str(self.session)], cwd=dir, start_new_session=True,
             stdin=subprocess.PIPE, stdout=(dir / f"{session}.stdout").open("w"), stderr=subprocess.STDOUT,
-            env={**os.environ, "BADBOT_PROVIDER": "echo", "NO_COLOR": "1", "TMPDIR": str(dir / "tmp"), **env},
+            env={**os.environ, "AKERN_PROVIDER": "echo", "NO_COLOR": "1", "TMPDIR": str(dir / "tmp"), **env},
             text=True)
 
     def type(self, *lines: str) -> None:
@@ -111,12 +111,12 @@ class Badbot:
 
 
 @pytest.fixture
-def badbot(tmp_path):
+def akern(tmp_path):
     (tmp_path / "tmp").mkdir()
-    started: list[Badbot] = []
+    started: list[Akern] = []
 
-    def start(session: str = "s", **env: str) -> Badbot:
-        started.append(bot := Badbot(tmp_path, session, **env))
+    def start(session: str = "s", **env: str) -> Akern:
+        started.append(bot := Akern(tmp_path, session, **env))
         return bot
 
     yield start

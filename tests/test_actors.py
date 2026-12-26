@@ -6,15 +6,15 @@ import io
 import time
 from pathlib import Path
 
-from badbot.events import (
+from akern.events import (
     Abort, Block, Cancel, Continue, Eof, Event, Exit, Hurry, Job, Message, Preempt, Queued,
     Returned, RunEnd, RunStart, Send, Settled, Text, ToolResult, ToolUse, TurnEnd, assistant, user,
 )
-from badbot.inbox import Inbox
-from badbot.kernel import Kernel
-from badbot.model import INTERRUPTED, answered
-from badbot.session import Session
-from badbot.tools import tools
+from akern.inbox import Inbox
+from akern.kernel import Kernel
+from akern.model import INTERRUPTED, answered
+from akern.session import Session
+from akern.tools import tools
 
 
 class Alone:

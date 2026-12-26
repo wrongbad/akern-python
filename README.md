@@ -1,11 +1,29 @@
-# badbot, in Python
+# akern, in Python
 
-A port of [akern-bash](https://github.com/wrongbad/akern-bash)'s badbot: an agent built as a concurrent
+A port of [akern-bash](https://github.com/wrongbad/akern-bash)'s akern: an agent built as a concurrent
 actor bus. Read that README for the story of why; this one says how the
 same design reads in Python.
 
+## Install
+
+With [uv](https://docs.astral.sh/uv/):
+
 ```bash
-uv run badbot [SESSION]          # BADBOT_PROVIDER=echo: no key needed
+uv tool install git+https://github.com/wrongbad/akern-python
+```
+
+Or, to work on it, from a clone, where your edits take effect at once:
+
+```bash
+git clone https://github.com/wrongbad/akern-python
+uv tool install -e ./akern-python
+```
+
+Either way, `akern` is then on your PATH (if your shell does not find it, run
+`uv tool update-shell` once and open a new one):
+
+```bash
+akern [SESSION]          # AKERN_PROVIDER=echo: no key needed
 ```
 
 Everything that happens is an event. Every actor hears every event, in one
@@ -42,11 +60,11 @@ async def job_after(self, seconds: float) -> AsyncIterator[Event]:
         yield Job(call=self.use.id)
 ```
 
-**Events** are pydantic models ([`events.py`](badbot/events.py)), so they
+**Events** are pydantic models ([`events.py`](akern/events.py)), so they
 read and write their own JSON, and `match` routes them by type and by field.
 An event of a type no one knows is still read, kept, and passed on.
 
-The **kernel** ([`kernel.py`](badbot/kernel.py), about 50 lines of code)
+The **kernel** ([`kernel.py`](akern/kernel.py), about 50 lines of code)
 gives each actor its own unbounded queue. `say` writes the event to the
 session file and puts it in every queue, so everyone hears the same order,
 and whoever speaks never waits for whoever listens.
@@ -58,11 +76,11 @@ await kernel.run([Inbox(session), model, tools, show], head=typed(session))
 
 | Actor | Its job |
 |---|---|
-| [`input`](badbot/input.py) | the head: what is typed becomes `send`, a `{` line is a command, then `eof` |
-| [`inbox`](badbot/inbox.py) | **when**: what is due goes in as one user message; runs, hurry, preempt, abort |
-| [`model`](badbot/model.py) | **talking**: on `continue`, a provider's turn, in a worker it can stop |
-| [`tools`](badbot/tools.py) | **doing**: each `tool_use` runs in a worker, and ends in a `block` |
-| [`show`](badbot/show.py) | the events as a person reads them |
+| [`input`](akern/input.py) | the head: what is typed becomes `send`, a `{` line is a command, then `eof` |
+| [`inbox`](akern/inbox.py) | **when**: what is due goes in as one user message; runs, hurry, preempt, abort |
+| [`model`](akern/model.py) | **talking**: on `continue`, a provider's turn, in a worker it can stop |
+| [`tools`](akern/tools.py) | **doing**: each `tool_use` runs in a worker, and ends in a `block` |
+| [`show`](akern/show.py) | the events as a person reads them |
 
 ## What falls out
 
@@ -95,7 +113,7 @@ sent, the turn's calls, the jobs) and one flag the other events need
 drains the provider catches the cancellation and ends the turn `aborted`, with
 the text it streamed so far. A provider is just an async generator of events
 and a final `Result`; it knows nothing of being stopped
-(see [`providers/echo.py`](badbot/providers/echo.py)).
+(see [`providers/echo.py`](akern/providers/echo.py)).
 
 **A process group per call.** Each call runs with `process_group=0`, so killing
 it is one `killpg`: everything it started goes, even what its parent left
@@ -112,8 +130,8 @@ bash version's fd 3, its one-byte-pipe mutex, and its bus file all go.
 ## Running
 
 ```bash
-export OPENAI_API_KEY=sk-... BADBOT_MODEL=gpt-5    # or BADBOT_PROVIDER=echo
-uv run badbot [session]
+export OPENAI_API_KEY=sk-... AKERN_MODEL=gpt-5    # or AKERN_PROVIDER=echo
+akern [session]
 ```
 
 Type, and it answers; type again while it works, and it reads you at its next
@@ -124,10 +142,12 @@ version's [events.md](https://github.com/wrongbad/akern-bash/blob/main/docs/even
 
 | Variable | |
 |---|---|
-| `BADBOT_PROVIDER` | `openai` (default): any Chat Completions server, by `OPENAI_BASE_URL`; `echo`: echoes you, and runs shell commands for lines starting with `!` |
-| `BADBOT_MODEL` | the model; else `OPENAI_MODEL` |
+| `AKERN_PROVIDER` | `openai` (default): any Chat Completions server, by `OPENAI_BASE_URL`; `echo`: echoes you, and runs shell commands for lines starting with `!` |
+| `AKERN_MODEL` | the model; else `OPENAI_MODEL` |
 
 ## Tests
+
+From a clone:
 
 ```bash
 uv run pytest

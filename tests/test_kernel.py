@@ -16,8 +16,8 @@ def assistant_texts(bot) -> list[str]:
     return [text(e["message"]["content"]) for e in bot.of("message") if e["source"] == "assistant"]
 
 
-def test_chat(badbot):
-    bot = badbot()
+def test_chat(akern):
+    bot = akern()
     bot.type("hi")
     bot.wait_for(lambda e: e["type"] == "run_end" and e["reason"] == "done")
     bot.finish()
@@ -30,8 +30,8 @@ def test_chat(badbot):
     assert order.index("run_start") < order.index("run_end") < order.index("settled") < order.index("exit")
 
 
-def test_tools(badbot):
-    bot = badbot()
+def test_tools(akern):
+    bot = akern()
     bot.type("!sleep 0.3 && echo a; echo b")
     bot.wait_for(lambda e: e["type"] == "run_end")
     bot.finish()
@@ -45,8 +45,8 @@ def test_tools(badbot):
     assert bot.of("run_end")[0]["reason"] == "done"
 
 
-def test_status(badbot):
-    bot = badbot()
+def test_status(akern):
+    bot = akern()
     bot.type("!exit 255;")  # two calls: "exit 255", and an empty one
     bot.wait_for(lambda e: e["type"] == "run_end")
     bot.type("!@nosuch {}")
@@ -59,8 +59,8 @@ def test_status(badbot):
     assert text(in_order[2]).startswith("[not run]\nno tool named nosuch")
 
 
-def test_job(badbot):
-    bot = badbot()
+def test_job(akern):
+    bot = akern()
     bot.type(call(command="sleep 3; echo job-out", wait=0))  # longer than the run it starts
     bot.process.stdin.close()  # eof at once: the kernel waits for the job
     bot.wait_for(lambda e: e["type"] == "exit", 25)
@@ -78,8 +78,8 @@ def test_job(badbot):
     assert (bot.session.parent / f"s.d/calls/{id}.out").read_text() == "job-out\n"
 
 
-def test_hurry(badbot):
-    bot = badbot()
+def test_hurry(akern):
+    bot = akern()
     bot.type("!sleep 5; echo fast")
     bot.wait_for(lambda e: e["type"] == "block" and e["block"]["status"] == "exit 0")  # fast
     bot.type("next")
@@ -98,8 +98,8 @@ def test_hurry(badbot):
     assert c == {"type": "text", "text": "next"}
 
 
-def test_preempt(badbot):
-    bot = badbot()
+def test_preempt(akern):
+    bot = akern()
     bot.type("one two three four five six seven eight")
     bot.wait_for(lambda e: e["type"] == "text_delta")
     bot.type('{"type":"send","content":"stop","when":"now"}')
@@ -112,8 +112,8 @@ def test_preempt(badbot):
     assert bot.of("run_end")[0]["reason"] == "done", "a pre-empted run goes on"
 
 
-def test_abort(badbot):
-    bot = badbot()
+def test_abort(akern):
+    bot = akern()
     bot.type("!sleep 30")
     start = bot.wait_for(lambda e: e["type"] == "tool_start")
     time.sleep(0.3)  # the call has started
@@ -129,8 +129,8 @@ def test_abort(badbot):
     assert bot.of("run_end")[1]["reason"] == "done"
 
 
-def test_abort_tree(badbot, tmp_path):
-    bot = badbot()
+def test_abort_tree(akern, tmp_path):
+    bot = akern()
     pids = tmp_path / "pids"
     p = shlex.quote(str(pids))
     # a child; a child that ignores TERM, and its child; and the call's own sleep
@@ -146,8 +146,8 @@ def test_abort_tree(badbot, tmp_path):
     bot.finish()
 
 
-def test_abort_jobs(badbot, tmp_path):
-    bot = badbot()
+def test_abort_jobs(akern, tmp_path):
+    bot = akern()
     pids = tmp_path / "pids"
     bot.type(call(command=f"sleep 35 & echo $! >>{shlex.quote(str(pids))}; wait; echo late", wait=0))
     bot.wait_for(lambda e: e["type"] == "run_end")
@@ -162,8 +162,8 @@ def test_abort_jobs(badbot, tmp_path):
     assert not [m for m in bot.of("message") if "[the job" in text(m["message"]["content"])]
 
 
-def test_abort_returns_what_waits(badbot):
-    bot = badbot()
+def test_abort_returns_what_waits(akern):
+    bot = akern()
     bot.type("!sleep 30")
     bot.wait_for(lambda e: e["type"] == "tool_start")
     bot.type("later", '{"type":"abort"}')
@@ -175,8 +175,8 @@ def test_abort_returns_what_waits(badbot):
     assert bot.of("run_end")[0]["reason"] == "aborted"
 
 
-def test_bad_send(badbot):
-    bot = badbot()
+def test_bad_send(akern):
+    bot = akern()
     bot.type('{"type":"send","content":[]}', '{"type":"send"}', '{"type":"send","content":[1,"x",{"no":"type"}]}',
              "{not json", "hi")
     bot.wait_for(lambda e: e["type"] == "run_end")
@@ -188,11 +188,11 @@ def test_bad_send(badbot):
     assert bot.of("message")[0]["message"]["content"] == [{"type": "text", "text": "hi"}]
 
 
-def test_resume(badbot):
-    bot = badbot()
+def test_resume(akern):
+    bot = akern()
     bot.type("hi")
     bot.finish()
-    bot = badbot()
+    bot = akern()
     bot.type("again")
     bot.finish()
     assert [r["run"] for r in bot.of("run_start")] == [1, 2] == [r["run"] for r in bot.of("run_end")]
@@ -204,10 +204,10 @@ def test_resume(badbot):
 
 
 @pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGHUP, signal.SIGTERM])
-def test_signal(badbot, sig):
+def test_signal(akern, sig):
     """A signal to the kernel's group, as a terminal sends it: everything ends,
     and the session goes on when run again, its unfinished call answered."""
-    bot = badbot()
+    bot = akern()
     sleep = f"sleep 36.{random.randrange(10**6):06d}"  # its own: other tests run beside it
     bot.type(call(command=sleep, wait=600))
     start = bot.wait_for(lambda e: e["type"] == "tool_start")
@@ -219,7 +219,7 @@ def test_signal(badbot, sig):
     until(lambda: group_empty(bot.process.pid), 2, "the kernel's group is not empty")
     assert not any(sleep in line for line in ps()), "the call still runs"
 
-    bot = badbot()  # resumed: the unfinished call is answered
+    bot = akern()  # resumed: the unfinished call is answered
     bot.type("hi")
     bot.finish()
     request = json.loads((bot.session.parent / "s.d/request.json").read_text())
@@ -237,8 +237,8 @@ def ps() -> list[str]:
     return subprocess.run(["ps", "-A", "-o", "command="], capture_output=True, text=True).stdout.splitlines()
 
 
-def test_big(badbot):
-    bot = badbot()
+def test_big(akern):
+    bot = akern()
     c = 'head -c 90000 /dev/zero | tr "\\0" x'
     bot.type("!" + "; ".join([c] * 6))
     bot.wait_for(lambda e: e["type"] == "run_end", 45)
@@ -252,8 +252,8 @@ def test_big(badbot):
     assert len(request["messages"]) == 3  # the last turn's: the question, the calls, their results
 
 
-def test_cut(badbot):
-    bot = badbot()
+def test_cut(akern):
+    bot = akern()
     bot.type("!head -c 150000 /dev/zero | tr '\\0' x")
     bot.wait_for(lambda e: e["type"] == "run_end")
     bot.finish()
@@ -262,13 +262,13 @@ def test_cut(badbot):
     assert result.endswith("\n" + "x" * 100000)
 
 
-def test_subagent(badbot, tmp_path):
-    bot = badbot()
-    me = shlex.join([sys.executable, "-m", "badbot"])
-    bot.type(call(command=f'echo "say hi" | BADBOT_PROVIDER=echo {me}', wait=0))
+def test_subagent(akern, tmp_path):
+    bot = akern()
+    me = shlex.join([sys.executable, "-m", "akern"])
+    bot.type(call(command=f'echo "say hi" | AKERN_PROVIDER=echo {me}', wait=0))
     bot.wait_for(lambda e: e["type"] == "message" and "[the job" in json.dumps(e), 30)
     bot.finish()
-    [inner] = [p for p in (tmp_path / "tmp").glob("badbot-session-*") if p.is_file()]
+    [inner] = [p for p in (tmp_path / "tmp").glob("akern-session-*") if p.is_file()]
     sub = events(inner)
     assert sub[0]["type"] == "hello" and sub[0]["session"] == str(inner) and sub[-1]["type"] == "exit"
     assert [r["reason"] for r in sub if r["type"] == "run_end"] == ["done"]
@@ -276,10 +276,10 @@ def test_subagent(badbot, tmp_path):
     assert "[exit 0]" in text(news["message"]["content"]) and "echo: say hi" in text(news["message"]["content"])
 
 
-def test_ids(badbot, tmp_path):
+def test_ids(akern, tmp_path):
     """Tool ids come from a model: as file names they are made safe; as data, kept.
     (A command line is any event: here, the assistant message a provider would say.)"""
-    bot = badbot()
+    bot = akern()
     one, up, slow, unknown = "$(touch pwned1)", "../x", "`touch pwned2`", "$(touch pwned3)"
     uses = [{"type": "tool_use", "id": id, "name": "shell", "input": {"command": command}}
             for id, command in [(one, "echo one"), (up, "echo two"), (slow, "sleep 39")]]

@@ -8,9 +8,9 @@ from datetime import date
 from pathlib import Path
 
 GUIDE = """\
-# badbot
+# akern
 
-You work through badbot, an agent kernel. Your one tool is `shell`: everything
+You work through akern, an agent kernel. Your one tool is `shell`: everything
 is an ordinary command in it, such as `cat -n f.c`, `grep -rn pattern src`,
 `git`, or a project's scripts.
 
@@ -31,10 +31,10 @@ one. Do not poll or sleep."""
 
 def system_prompt(here: Path | None = None) -> str:
     here = here or Path.cwd()
-    badbot = shlex.join([sys.executable, "-m", "badbot"])
+    akern = shlex.join([sys.executable, "-m", "akern"])
     parts = [
         GUIDE,
-        f'A subagent is a job too: `echo "its task" | {badbot}`\n'
+        f'A subagent is a job too: `echo "its task" | {akern}`\n'
         'with `"wait": 0` runs another agent like you, beside you; what it says is its\n'
         "result. Give it a task that stands alone, and go on with your own.",
     ]

@@ -1,7 +1,7 @@
-"""badbot [SESSION]: an agent. Resumes SESSION if it exists; starts a new one if none.
+"""akern [SESSION]: an agent. Resumes SESSION if it exists; starts a new one if none.
 
-    BADBOT_PROVIDER  NAME runs providers/NAME.py; openai if unset (echo: no key needed)
-    BADBOT_MODEL     the model the provider asks for
+    AKERN_PROVIDER  NAME runs providers/NAME.py; openai if unset (echo: no key needed)
+    AKERN_MODEL     the model the provider asks for
 
 Type, and it answers; type again while it works, and it reads you at its next
 step. A line starting with { is a command: {"type":"abort"}, say. Ctrl-D ends
@@ -53,8 +53,8 @@ def main() -> None:
     if any(arg in ("-h", "--help") for arg in sys.argv[1:]):
         print(__doc__.strip())
         return
-    settings = dict(provider=os.environ.get("BADBOT_PROVIDER") or "openai",
-                    model=os.environ.get("BADBOT_MODEL", ""))
+    settings = dict(provider=os.environ.get("AKERN_PROVIDER") or "openai",
+                    model=os.environ.get("AKERN_MODEL", ""))
     session = Session(Path(sys.argv[1]), **settings) if sys.argv[1:] else Session.new(**settings)
     sys.exit(asyncio.run(serve(session)))
 
