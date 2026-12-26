@@ -1,11 +1,13 @@
 """A session: the file that holds every event, and the directory beside it.
 
 The file is the state. Resuming is reading it again: the inbox counts its runs,
-the model takes its messages as the conversation so far. Nothing else is kept.
+and the context, if its own file is gone, is every message in it.
 
     S              every event, one per line
+    S.d/context.jsonl  the context: every message the model is sent, its to edit (context.py)
     S.d/request.json   the last request a provider was asked
     S.d/calls/ID.out   a call's stdout and stderr, all of it
+    S.d/calls/ID.pid   its process group, while it runs
 """
 
 import os
@@ -41,6 +43,13 @@ class Session:
         letters, digits, _ and - becomes _."""
         return self.dir / "calls" / f"{re.sub(r'[^A-Za-z0-9_-]', '_', call)}.out"
 
+    def pid(self, call: str) -> Path:
+        return self.output(call).with_suffix(".pid")
+
+    @property
+    def context(self) -> Path:
+        return self.dir / "context.jsonl"
+
     @property
     def request(self) -> Path:
         return self.dir / "request.json"
@@ -50,7 +59,7 @@ def read(path: Path):
     """The events of a session file; a line that is not one is skipped."""
     if not path.exists():
         return
-    for line in path.read_text().splitlines():
+    for line in path.read_text().split("\n"):  # not splitlines: JSON may hold a U+2028
         try:
             yield Event.parse(line)
         except ValueError:

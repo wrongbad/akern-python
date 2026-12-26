@@ -3,6 +3,9 @@ The first path segment picks the scenario: OPENAI_BASE_URL=http://127.0.0.1:PORT
 
 import asyncio
 import json
+import re
+import shlex
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,7 +14,7 @@ import pytest
 
 from akern import providers
 from akern.events import (
-    Request, Result, Text, TextDelta, ToolResult, ToolUse, TurnEnd, Usage, assistant, user,
+    ChatMessage, Request, Result, Text, TextDelta, ToolResult, ToolUse, TurnEnd, Usage, assistant, user,
 )
 from akern.model import relay
 from akern.tools import TOOLS
@@ -40,6 +43,10 @@ STREAMS = {
 }
 
 
+IMAGE = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}
+ADD = f"import json,sys; print(json.dumps(dict(role='user', content=[{IMAGE}])), file=open(sys.argv[1], 'a'))"
+
+
 class Mock(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     requests: dict[str, tuple[dict, str]] = {}  # scenario: (body, Authorization)
@@ -55,6 +62,18 @@ class Mock(BaseHTTPRequestHandler):
             return self.plain(401, {"error": {"message": "Incorrect API key provided: sk-test", "code": "invalid_api_key"}})
         if scenario == "strerror":
             return self.plain(404, {"error": "model not found"})
+        if scenario == "blind" and any(isinstance(m["content"], list) for m in body["messages"]):
+            return self.plain(400, {"error": {"message": "this model cannot see"}})
+        if scenario == "picky":
+            if "BAD" in [m["content"] for m in body["messages"]]:
+                return self.plain(400, {"error": {"message": "BAD is not allowed"}})
+            if any(len(m["content"]) > 20_000 for m in body["messages"]):
+                return self.plain(400, {"error": {"message": "too long"}})
+        stream = STREAMS.get(scenario, TEXT)
+        if scenario in ("cat", "add") and len(body["messages"]) == 2:  # the first turn: asks for an image
+            [path] = re.findall(r"Your context is (\S+),", body["messages"][0]["content"])
+            command = "cat shot.png" if scenario == "cat" else shlex.join([sys.executable, "-c", ADD, path])
+            stream = [call(0, "c1", "shell", json.dumps({"command": command})), chunk(finish="tool_calls")]
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Connection", "close")
@@ -68,7 +87,7 @@ class Mock(BaseHTTPRequestHandler):
                 time.sleep(20)
                 return
             self.send(": keep-alive" + nl + nl)
-            for c in STREAMS.get(scenario, TEXT):
+            for c in stream:
                 self.send(prefix + json.dumps(c) + nl + nl)
             self.send(prefix + "[DONE]" + nl + nl)
         except (BrokenPipeError, ConnectionResetError):
@@ -170,6 +189,53 @@ def test_request(openai):
     [tool] = body["tools"]
     assert tool["type"] == "function" and tool["function"]["name"] == "shell"
     assert tool["function"]["parameters"]["required"] == ["command"]
+
+
+def test_images(openai):
+    """In order, as parts; and an image as this API has it, as it is."""
+    linked = {"type": "image", "source": {"type": "url", "url": "http://x/y.png"}}
+    native = {"type": "image_url", "image_url": {"url": "http://x/z.png"}}
+    message = ChatMessage.model_validate({"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "t1", "content": "[exit 0]"},
+        {"type": "text", "text": "look:"}, IMAGE, linked, native]})
+    openai("images", REQUEST.model_copy(update={"messages": [message]}))
+    assert Mock.requests["images"][0]["messages"][1:] == [
+        {"role": "tool", "tool_call_id": "t1", "content": "[exit 0]"},
+        {"role": "user", "content": [
+            {"type": "text", "text": "look:"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+            {"type": "image_url", "image_url": {"url": "http://x/y.png"}}, native]}]
+
+
+@pytest.mark.parametrize("how", ["cat", "add"])
+def test_kernel_look(server, akern, tmp_path, how):
+    """The model prints an image, or adds one to its context, and is sent it next turn."""
+    (tmp_path / "shot.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    bot = akern(AKERN_PROVIDER="openai", AKERN_MODEL="m", OPENAI_API_KEY="k", OPENAI_BASE_URL=f"{server}/{how}")
+    bot.type("what is in it?")
+    bot.wait_for(lambda e: e["type"] == "run_end")
+    bot.finish()
+    assert not bot.of("error")
+    system, asked, *rest = Mock.requests[how][0]["messages"]
+    use, result, image = rest if how == "cat" else [*rest[1:], rest[0]]
+    assert result["content"].startswith("[exit 0]\n" + ("[image/png, 8 bytes]" if how == "cat" else ""))
+    assert asked["content"] == "what is in it?" and use["tool_calls"][0]["id"] == result["tool_call_id"] == "c1"
+    assert image == {"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}]}
+
+
+def test_kernel_bad_image(server, akern):
+    """One that is sent and rejected does not stay to fail every turn after it."""
+    bot = akern(AKERN_PROVIDER="openai", AKERN_MODEL="m", OPENAI_API_KEY="k", OPENAI_BASE_URL=f"{server}/blind")
+    bot.type(json.dumps({"type": "send", "content": [{"type": "text", "text": "see?"}, IMAGE]}))
+    bot.wait_for(lambda e: e["type"] == "run_end")
+    bot.type('{"type":"send","content":[{"type":"image"}]}')  # not an image: not sent
+    bot.finish()
+    assert [r["reason"] for r in bot.of("run_end")] == ["done"] and len(bot.of("reverted")) == 1
+    assert [e["where"] for e in bot.of("error")] == ["provider", "send"]
+    _, asked, told = Mock.requests["blind"][0]["messages"]
+    assert asked["content"].startswith("see?\n[an image, left out: it is in ")
+    assert "cannot see" in told["content"]
 
 
 def test_stopped(server, monkeypatch):

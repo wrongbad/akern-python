@@ -14,33 +14,30 @@ from collections.abc import AsyncIterator
 from contextlib import suppress
 from pathlib import Path
 
-from .events import Block, Cancel, Event, Hurry, Job, Message, Text, ToolResult, ToolStart, ToolUse
+from .events import Block, Cancel, Event, Job, Message, ToolResult, ToolStart, ToolUse
 from .kernel import Bus
+from .output import show
 from .session import Session
 
 SHELL = {
     "name": "shell",
     "description": (
-        "Run a command with bash, stdout and stderr together. The result's first line is "
-        "[exit N], or [killed] if it was stopped; the output follows. Each call is a fresh "
-        "shell in the working directory. You get the result when the command ends, unless "
-        "wait runs out or a message arrives first: then it goes on as a job, and its result "
-        "arrives later as a message of its own."
+        "Run a command with bash, in a fresh shell in the working directory. The result's first "
+        "line is [exit N], or [killed] if it was stopped; then stdout and stderr, together. "
+        "If they are an image (PNG, JPEG, GIF or WebP), you see it: cat shot.png"
     ),
     "input_schema": {
         "type": "object",
         "properties": {
             "command": {"type": "string", "description": "The command line, as you would type it."},
             "wait": {"type": "number", "minimum": 0, "description": (
-                "Seconds to wait before it goes on as a job; 0 for a server or anything you "
-                "need not wait for. By default, until it ends.")},
+                "Seconds to wait before it goes on as a job; 0 for at once. By default, until it ends.")},
         },
         "required": ["command"],
     },
 }
 TOOLS = [SHELL]
-LIMIT = 100_000  # bytes of output in a result; all of it is in the call's file
-GRACE = 2.0  # seconds from SIGTERM to SIGKILL; and a hurried call's, before it is a job
+GRACE = 2.0  # seconds from SIGTERM to SIGKILL
 
 
 async def tools(bus: Bus, session: Session) -> AsyncIterator[Event]:
@@ -50,13 +47,12 @@ async def tools(bus: Bus, session: Session) -> AsyncIterator[Event]:
             case Message(source="assistant", message=message):
                 for use in message.tool_uses:
                     yield ToolStart(call=use.id, name=use.name, input=use.input)
-                    call = running[use.id] = Call(use, session.output(use.id))
+                    call = running[use.id] = Call(use, session.output(use.id), session.pid(use.id))
                     call.task = bus.spawn(call.run())
                     if isinstance(wait := use.input.get("wait"), int | float):
                         bus.spawn(call.job_after(wait))
-            case Hurry():  # a message waits: a call still running in a moment goes on as a job
-                for call in running.values():
-                    bus.spawn(call.job_after(GRACE))
+            case Job(call=id) if id in running:  # its timer need not say so too
+                running[id].job = True
             case Cancel(call=id) if id in running:
                 running[id].kill()
             case Block(call=id):
@@ -65,8 +61,8 @@ async def tools(bus: Bus, session: Session) -> AsyncIterator[Event]:
 
 
 class Call:
-    def __init__(self, use: ToolUse, output: Path):
-        self.use, self.output = use, output
+    def __init__(self, use: ToolUse, output: Path, pid: Path):
+        self.use, self.output, self.pid = use, output, pid
         self.task: asyncio.Task | None = None
         self.process: asyncio.subprocess.Process | None = None
         self.status: str | None = None  # how it ended, once it has
@@ -90,9 +86,11 @@ class Call:
             self.process = await asyncio.create_subprocess_exec(
                 "bash", "-c", command, stdin=asyncio.subprocess.DEVNULL, stdout=out,
                 stderr=asyncio.subprocess.STDOUT, process_group=0)
+        self.pid.write_text(f"{self.process.pid}\n")
         if self.killed:  # cancelled before it started
             self.kill()
         code = await self.process.wait()
+        self.pid.unlink(missing_ok=True)  # another process may have it next
         if self.killed and (code < 0 or code > 128):
             return "killed"
         return f"exit {code if code >= 0 else 128 - code}"
@@ -102,14 +100,8 @@ class Call:
         return "not run"
 
     def result(self, ran: float) -> ToolResult:
-        size = self.output.stat().st_size
-        with self.output.open("rb") as f:
-            output = f.read(LIMIT).decode(errors="replace")
-        head = f"[{self.status}]"
-        if size > LIMIT:
-            head = f"[{self.status}; cut at {LIMIT} of {size} bytes, all of it in {self.output}]"
-        return ToolResult(tool_use_id=self.use.id, content=[Text(text=f"{head}\n{output}")],
-                          name=self.use.name, status=self.status, ran=round(ran, 1))
+        return ToolResult(tool_use_id=self.use.id, content=show(self.output, self.status), name=self.use.name,
+                          status=self.status, ran=round(ran, 1))
 
     async def job_after(self, seconds: float) -> AsyncIterator[Event]:
         """Worker: a timer. If the call still runs when it goes off, it goes on

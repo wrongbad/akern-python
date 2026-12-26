@@ -13,12 +13,14 @@ from typing import Any
 import httpx
 
 from ..events import (
-    ChatMessage, Event, Request, Result, Text, TextDelta, ToolResult, ToolUse, Usage, assistant,
+    ChatMessage, ContentBlock, Event, Image, OtherBlock, Request, Result, Text, TextDelta, ToolResult, ToolUse,
+    Usage, assistant,
 )
 from . import ProviderError
 
 STOPS = {"stop": "end_turn", "tool_calls": "tool_use", "function_call": "tool_use",
          "length": "max_tokens", "content_filter": "refusal"}
+REJECTED = (400, 413, 422)  # the messages are at fault, or too many
 
 
 async def stream(request: Request) -> AsyncIterator[Event]:
@@ -34,7 +36,8 @@ async def stream(request: Request) -> AsyncIterator[Event]:
         async with client.stream("POST", f"{base}/chat/completions", json=body(request, model),
                                  headers={"Authorization": f"Bearer {key}"}) as response:
             if response.is_error:
-                raise ProviderError(f"openai: {error_message((await response.aread()).decode())}")
+                raise ProviderError(f"openai: {error_message((await response.aread()).decode())}",
+                                    rejected=response.status_code in REJECTED)
             async for line in response.aiter_lines():
                 if text := reply.read(line):
                     yield TextDelta(text=text)
@@ -43,7 +46,8 @@ async def stream(request: Request) -> AsyncIterator[Event]:
 
 def body(request: Request, model: str) -> dict[str, Any]:
     """The request, in Chat Completions' terms: a user message's tool results
-    become "tool" messages, and its text one "user" message."""
+    become "tool" messages, and its text and all images one "user" message
+    (a "tool" message holds only text)."""
     messages: list[dict[str, Any]] = [{"role": "system", "content": request.system}] if request.system else []
     for message in request.messages:
         messages += chat(message)
@@ -63,7 +67,21 @@ def chat(message: ChatMessage) -> list[dict[str, Any]]:
         return [said]
     results = [{"role": "tool", "tool_call_id": b.tool_use_id, "content": b.text}
                for b in message.content if isinstance(b, ToolResult)]
-    return results + ([{"role": "user", "content": text}] if text else [])
+    images = [image for b in message.content if isinstance(b, ToolResult) for image in b.images]
+    parts = [part for b in [*images, *message.content] if (part := shown(b))]
+    if all(part["type"] == "text" for part in parts):  # a string: every server takes one
+        return results + ([{"role": "user", "content": text}] if text else [])
+    return results + [{"role": "user", "content": parts}]
+
+
+def shown(block: ContentBlock) -> dict[str, Any] | None:
+    match block:
+        case Text(text=text) if text:
+            return {"type": "text", "text": text}
+        case Image(url=url):
+            return {"type": "image_url", "image_url": {"url": url}}
+        case OtherBlock(type="image_url"):  # as this API has it already
+            return block.model_dump()
 
 
 @dataclass

@@ -77,15 +77,15 @@ await kernel.run([Inbox(session), model, tools, show], head=typed(session))
 | Actor | Its job |
 |---|---|
 | [`input`](akern/input.py) | the head: what is typed becomes `send`, a `{` line is a command, then `eof` |
-| [`inbox`](akern/inbox.py) | **when**: what is due goes in as one user message; runs, hurry, preempt, abort |
-| [`model`](akern/model.py) | **talking**: on `continue`, a provider's turn, in a worker it can stop |
+| [`inbox`](akern/inbox.py) | **when**: what is due goes in as one user message; runs, preempt, abort |
+| [`model`](akern/model.py) | **talking**: on `continue`, a provider's turn on [the context](akern/context.py), in a worker it can stop |
 | [`tools`](akern/tools.py) | **doing**: each `tool_use` runs in a worker, and ends in a `block` |
 | [`show`](akern/show.py) | the events as a person reads them |
 
 ## What falls out
 
-**State as position.** The bash inbox keeps flags (`open`, `busy`, `settled`,
-`hurried`) and decides what to do after every event. Here the inbox's life is
+**State as position.** The bash inbox keeps flags (`open`, `busy`, `settled`)
+and decides what to do after every event. Here the inbox's life is
 written top to bottom, and where it is in that code is its state:
 
 ```python
@@ -105,9 +105,13 @@ while True:
 
 `async for e in X: yield e` is `yield from X` for async generators. A run is
 a loop of turns, a turn is "wait until the model stops talking, then until its
-calls are answered", and `hurried` is a local. What is left is data (what was
+calls are answered". What is left is data (what was
 sent, the turn's calls, the jobs) and one flag the other events need
 (`talking`).
+
+**A message never waits.** What you type while calls run goes in at once: the
+calls still running go on as jobs, and their results come later. You speak up
+because something is going the wrong way, and waiting only lets it go further.
 
 **Stopping is cancelling.** Preempt cancels the turn's task. The relay that
 drains the provider catches the cancellation and ends the turn `aborted`, with
@@ -126,6 +130,36 @@ and every call that never answered is answered `[interrupted]`.
 
 **No locks, no fds.** One event loop on one thread: `say` is atomic, so the
 bash version's fd 3, its one-byte-pipe mutex, and its bus file all go.
+
+## The model's own context
+
+After [Freehand](https://arxiv.org/abs/2612.02442): give the model a shell, its
+own memory and a meter, and let it decide the rest. There is one tool, and the
+[prompt](akern/prompt.py) says how things work here, not how to work.
+
+- **Memory.** What the model is sent is a file, `SESSION.d/context.jsonl`, one
+  message per line. It has a shell, so it can edit it: drop a long log, sum up
+  what is finished. The next turn sends the file as it is. No compaction
+  happens on its behalf, and the session file still has every message.
+- **Eyes.** `cat shot.png` shows it the image: PNG, JPEG, GIF or WebP, up to 3 MB
+  ([`output.py`](akern/output.py)). It is in the context like any result, to
+  prune once seen. (You can send one too: a `send` whose `content` has an
+  `image` block.) Other output that is not text is only named, not shown.
+- **A meter.** Each turn's results end with `[context: 48213 tokens]`, if the
+  provider says.
+- **A way back.** A provider may reject what it is sent: a bad edit, or more
+  than fits. Then the context goes back to the last that was accepted, plus what
+  came since, with its long texts cut and images left out, and the model hears why.
+  Nothing you typed is dropped, only cut if it is long; what was rejected is kept in
+  `context.jsonl.rejected`. If that is rejected too, the run ends in an error.
+  Other failures (no network, a bad key) leave the context alone.
+
+What is new is added to the file as each turn starts, so every message is sent
+at least once. But an edit slow enough to run on as a job writes over what was
+added meanwhile; the prompt says so.
+
+You can edit the file too. Delete it, between runs, and it is made again from
+the session.
 
 ## Running
 

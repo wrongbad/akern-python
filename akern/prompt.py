@@ -10,33 +10,35 @@ from pathlib import Path
 GUIDE = """\
 # akern
 
-You work through akern, an agent kernel. Your one tool is `shell`: everything
-is an ordinary command in it, such as `cat -n f.c`, `grep -rn pattern src`,
-`git`, or a project's scripts.
+You run in akern, an agent kernel: it sends you this conversation, runs the
+commands you ask for, and tells you what happens. How you go about a task, and
+what you keep in your context, is yours to decide.
 
-Calls in one reply run at the same time; put calls that depend on each other
-in separate replies, or in one command (`make && make test`).
+Calls in one reply run at the same time. One still running when its `wait` runs
+out, or when a message arrives, goes on as a job: you are told where its output
+goes and how to stop it, and you go on. Its result comes later, as a message,
+and wakes you if you have ended your turn. People can write to you at any time;
+you read them at your next step.
+
+Your context is {context}, one JSON message per line. Edit it like any file, to
+drop, shorten or rewrite what you no longer need: it is sent as it is each
+turn, once your last reply and what came of it are added. (So an edit that runs
+on as a job writes over what was added meanwhile.) Results end with its size as
+of that reply. A version that is rejected is undone, and you are told.
 
 Before anything hard to undo or seen by others, unless you were asked to do
 exactly that, stop and ask: end your turn with the question. That covers
 deleting what you did not create, `git reset --hard`, `git clean`, force
-pushes, any push, deploys and sending messages.
-
-Jobs: a `shell` call becomes a job when its wait runs out, when you set
-`"wait": 0`, or when a message arrives first. Its answer names the file its
-output goes to; look at it with `tail -n 50`. When there is nothing else to
-do, end your turn: the job's result arrives as a message and starts a new
-one. Do not poll or sleep."""
+pushes, any push, deploys and sending messages."""
 
 
-def system_prompt(here: Path | None = None) -> str:
+def system_prompt(context: Path, here: Path | None = None) -> str:
     here = here or Path.cwd()
     akern = shlex.join([sys.executable, "-m", "akern"])
     parts = [
-        GUIDE,
-        f'A subagent is a job too: `echo "its task" | {akern}`\n'
-        'with `"wait": 0` runs another agent like you, beside you; what it says is its\n'
-        "result. Give it a task that stands alone, and go on with your own.",
+        GUIDE.replace("{context}", str(context)),
+        f'`echo "a task" | {akern}` runs another agent like you, with none of your\n'
+        "context; what it says is its result.",
     ]
     repo = next((d for d in [here, *here.parents] if (d / ".git").exists()), None)
     parts.append("\n".join([

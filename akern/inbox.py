@@ -4,8 +4,8 @@ and when the model talks.
 It holds what waits to go in (what was sent, and jobs' late results) and the
 turn's tool results; whenever the model is not talking, all that is due goes in
 as one user message. Every call is answered in that message: one still running,
-by a note that it is now a job. A message waits for the turn's calls, but not
-for long: it asks the tools to hurry, and the slow ones go on as jobs.
+by a note that it is now a job. A message never waits for a call: the calls
+still running go on as jobs.
 
 It alone decides what an abort stops (preempt, cancel), so the other actors
 hear those decisions in order, after the events they concern.
@@ -16,11 +16,12 @@ a time, each run a turn at a time. Where it is in that code is its state.
 waits, it still hears everything, and says what each event calls for.)
 """
 
+import shlex
 from collections.abc import AsyncIterator, Callable
 
 from .events import (
-    Abort, Block, Cancel, ChatMessage, ContentBlock, Continue, Eof, Error, Event, Exit, Hurry,
-    Job, Message, Preempt, Queued, Returned, RunEnd, RunStart, Send, Settled, Text, ToolResult,
+    Abort, Block, Cancel, ChatMessage, ContentBlock, Continue, Eof, Error, Event, Exit, Job,
+    Message, Preempt, Queued, Returned, Reverted, RunEnd, RunStart, Send, Settled, Text, ToolResult,
     TurnEnd,
 )
 from .kernel import Bus
@@ -36,12 +37,13 @@ class Inbox:
         self.session = session
         self.runs = sum(isinstance(e, RunStart) for e in session.history)
         self.sent: list[ContentBlock] = []  # what was sent, waiting to go in
-        self.news: list[Text] = []  # jobs' late results, waiting to go in
+        self.news: list[ContentBlock] = []  # jobs' late results, and other news, waiting to go in
         self.calls: dict[str, ToolResult | None] = {}  # the turn's calls, in order: answered, or not yet
         self.jobs: set[str] = set()  # calls answered by a note, still running
         self.talking = False  # between continue and turn_end
         self.aborted = False
         self.stop = ""  # how the last turn ended
+        self.used = 0  # the context's tokens, as of then
         self.eof = False
 
     @property
@@ -87,20 +89,25 @@ class Inbox:
 
     async def turn(self) -> AsyncIterator[Event]:
         """The model talks; then each call it asked for is answered, or goes on
-        as a job. A message waiting for them asks them, once, to hurry."""
+        as a job, at the latest when there is something to tell the model."""
         self.talking = True
         async for e in self.until(lambda: not self.talking): yield e
-        hurried = False
         while self.pending:
-            if self.due and not self.aborted and not hurried:
-                hurried = True
-                yield Hurry()
+            if self.due and not self.aborted:
+                for id in self.pending:
+                    self.to_job(id)
+                    yield Job(call=id)
+                return
             async for e in self.hear(): yield e
 
     def delivery(self) -> Message | None:
         """What is due, as one user message: an answer for each of the turn's
-        calls first, in call order; then, unless the run is aborted, what waits."""
+        calls first, in call order, and how full the context is; then, unless the
+        run is aborted, what waits."""
         results: list[ContentBlock] = list(self.calls.values())
+        if results and self.used:
+            meter = Text(text=f"[context: {self.used} tokens]")
+            results[-1] = results[-1].model_copy(update={"content": [*results[-1].content, meter]})
         waiting: list[ContentBlock] = []
         if not self.aborted:
             waiting, self.sent, self.news = self.sent + self.news, [], []
@@ -145,21 +152,26 @@ class Inbox:
                     self.calls[use.id] = None
                     if self.aborted:  # asked for before the provider was stopped
                         yield Cancel(call=use.id)
-            case TurnEnd(stop=stop):
+            case TurnEnd(stop=stop, usage=usage):
                 self.talking, self.stop = False, stop
+                self.used = usage.total if usage else self.used
+            case Reverted(message=message):
+                self.news.append(Text(text=f"[{message}]"))
             case Job(call=id) if id in self.pending:
-                self.calls[id] = self.job_note(id)
-                self.jobs.add(id)
+                self.to_job(id)
             case Block(call=id, block=result) if id in self.pending:
                 self.calls[id] = result
             case Block(call=id, block=result) if id in self.jobs:
                 # its call was answered: its result is news, and wakes the model
                 self.jobs.remove(id)
-                self.news.append(Text(text=f"[the job {id} has ended] {result.text}"))
+                self.news += [Text(text=f"[the job {id} has ended] {result.text}"), *result.images]
             case Eof():
                 self.eof = True
 
-    def job_note(self, id: str) -> ToolResult:
+    def to_job(self, id: str) -> None:
+        """Answers a call that still runs, with a note: it goes on as a job."""
         text = (f"[a job now: its result comes later, in a message of its own. "
-                f"Its output: {self.session.output(id)}]")
-        return ToolResult(tool_use_id=id, content=[Text(text=text)])
+                f"Its output: {self.session.output(id)}. "
+                f"To stop it: kill -- -$(cat {shlex.quote(str(self.session.pid(id)))})]")
+        self.calls[id] = ToolResult(tool_use_id=id, content=[Text(text=text)])
+        self.jobs.add(id)

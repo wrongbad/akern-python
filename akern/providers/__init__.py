@@ -17,7 +17,12 @@ from ..events import Event, Request
 
 
 class ProviderError(Exception):
-    pass
+    """A turn that failed. Rejected: for what was asked, so asking the same again
+    fails again; otherwise (no network, a bad key) the request was not at fault."""
+
+    def __init__(self, message: str, rejected: bool = False):
+        super().__init__(message)
+        self.rejected = rejected
 
 
 async def stream(name: str, request: Request) -> AsyncIterator[Event]:

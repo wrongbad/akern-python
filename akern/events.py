@@ -9,7 +9,9 @@ type no one here knows is read as a plain `Event`, kept, and passed on.
 import json
 from typing import Annotated, Any, ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict, Discriminator, Tag, TypeAdapter, ValidationError
+from pydantic import (
+    BaseModel, BeforeValidator, ConfigDict, Discriminator, Tag, TypeAdapter, ValidationError,
+)
 
 
 class Model(BaseModel):
@@ -27,6 +29,11 @@ class Text(Model):
     text: str
 
 
+def _blocks(content: Any) -> Any:
+    """Content may be a plain string, as APIs allow, and as one writes by hand."""
+    return [Text(text=content)] if isinstance(content, str) else content
+
+
 class ToolUse(Model):
     type: Literal["tool_use"] = "tool_use"
     id: str
@@ -34,10 +41,31 @@ class ToolUse(Model):
     input: dict[str, Any] = {}
 
 
+class Base64(Model):
+    type: Literal["base64"]
+    media_type: str
+    data: str
+
+
+class Url(Model):
+    type: Literal["url"]
+    url: str
+
+
+class Image(Model):
+    type: Literal["image"] = "image"
+    source: Annotated[Base64 | Url, Discriminator("type")]
+
+    @property
+    def url(self) -> str:
+        source = self.source
+        return source.url if isinstance(source, Url) else f"data:{source.media_type};base64,{source.data}"
+
+
 class ToolResult(Model):
     type: Literal["tool_result"] = "tool_result"
     tool_use_id: str
-    content: list[Text]
+    content: Annotated[list[Annotated[Text | Image, Discriminator("type")]], BeforeValidator(_blocks)]
     is_error: bool = False
     name: str | None = None  # the tool,
     status: str | None = None  # how it ended: "exit 0", "killed", "not run"
@@ -45,24 +73,29 @@ class ToolResult(Model):
 
     @property
     def text(self) -> str:
-        return "".join(t.text for t in self.content)
+        return "\n".join(b.text for b in self.content if isinstance(b, Text))
+
+    @property
+    def images(self) -> list[Image]:
+        return [b for b in self.content if isinstance(b, Image)]
 
 
 class OtherBlock(Model):
-    """A block of any other type (an image, say): kept, never looked at."""
+    """A block of any other type: kept, never looked at."""
 
     type: str
 
 
 def _block_type(block: Any) -> str:
     kind = block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
-    return kind if kind in ("text", "tool_use", "tool_result") else "other"
+    return kind if kind in ("text", "tool_use", "tool_result", "image") else "other"
 
 
 ContentBlock = Annotated[
     Annotated[Text, Tag("text")]
     | Annotated[ToolUse, Tag("tool_use")]
     | Annotated[ToolResult, Tag("tool_result")]
+    | Annotated[Image, Tag("image")]
     | Annotated[OtherBlock, Tag("other")],
     Discriminator(_block_type),
 ]
@@ -70,7 +103,7 @@ ContentBlock = Annotated[
 
 class ChatMessage(Model):
     role: Literal["user", "assistant"]
-    content: list[ContentBlock]
+    content: Annotated[list[ContentBlock], BeforeValidator(_blocks)]
 
     @property
     def tool_uses(self) -> list[ToolUse]:
@@ -82,6 +115,10 @@ class Usage(Model):
     output: int = 0
     cache_read: int = 0
     cache_write: int = 0
+
+    @property
+    def total(self) -> int:
+        return self.input + self.output + self.cache_read + self.cache_write
 
 
 # ---------------------------------------------------------------- events
@@ -191,10 +228,6 @@ class Preempt(Event):
     type: Literal["preempt"] = "preempt"
 
 
-class Hurry(Event):
-    type: Literal["hurry"] = "hurry"
-
-
 class Cancel(Event):
     type: Literal["cancel"] = "cancel"
     call: str
@@ -230,6 +263,13 @@ class TurnEnd(Event):
     turn: int
     stop: str  # "end_turn", "tool_use", "max_tokens", "aborted", "error", ...
     usage: Usage | None = None
+
+
+class Reverted(Event):
+    """What was sent was rejected, and the context went back; the model is told."""
+
+    type: Literal["reverted"] = "reverted"
+    message: str
 
 
 # The tools.

@@ -78,15 +78,15 @@ def test_job(akern):
     assert (bot.session.parent / f"s.d/calls/{id}.out").read_text() == "job-out\n"
 
 
-def test_hurry(akern):
+def test_barge(akern):
+    """A message never waits for a call: what still runs goes on as a job, at once."""
     bot = akern()
-    bot.type("!sleep 5; echo fast")
+    bot.type("!sleep 3; echo fast")
     bot.wait_for(lambda e: e["type"] == "block" and e["block"]["status"] == "exit 0")  # fast
+    t0 = time.monotonic()
     bot.type("next")
-    bot.wait_for(lambda e: e["type"] == "hurry", 10)
-    hurried = time.monotonic()
-    bot.wait_for(lambda e: e["type"] == "job", 10)
-    assert 1.3 <= time.monotonic() - hurried <= 5, "the job did not come about 2s after hurry"
+    bot.wait_for(lambda e: e["type"] == "message" and e["source"] == "results+inbox", 10)
+    assert time.monotonic() - t0 < 1, "the message waited"
     bot.wait_for(lambda e: e["type"] == "message" and "[the job" in json.dumps(e))
     bot.finish()
     slow, fast = [s["call"] for s in bot.of("tool_start")]
@@ -96,6 +96,22 @@ def test_hurry(akern):
     assert a["tool_use_id"] == slow and text(a).startswith("[a job now")
     assert b["tool_use_id"] == fast and text(b) == "[exit 0]\nfast\n"
     assert c == {"type": "text", "text": "next"}
+
+
+def test_job_stopped_by_its_note(akern, tmp_path):
+    """The command a job's note gives for stopping it does, and all it started."""
+    bot = akern()
+    pids = tmp_path / "pids"
+    bot.type(call(command=f"sleep 37 & echo $! >>{shlex.quote(str(pids))}; wait", wait=0))
+    bot.wait_for(lambda e: e["type"] == "run_end")
+    until(lambda: pids.exists() and pids.read_text().strip(), 5, "the job did not start")
+    note = text([m for m in bot.of("message") if m["source"] == "results"][0]["message"]["content"])
+    stop = note.partition("To stop it: ")[2].removesuffix("]")
+    bot.type(call(command=stop))
+    bot.wait_for(lambda e: e["type"] == "message" and "has ended] [exit 143]" in json.dumps(e))
+    until(lambda: gone(int(pids.read_text())), 4, "what the job started still runs")
+    bot.finish()
+    assert not list((tmp_path / "s.d/calls").glob("*.pid"))
 
 
 def test_preempt(akern):
@@ -164,15 +180,14 @@ def test_abort_jobs(akern, tmp_path):
 
 def test_abort_returns_what_waits(akern):
     bot = akern()
-    bot.type("!sleep 30")
-    bot.wait_for(lambda e: e["type"] == "tool_start")
+    bot.type("one two three four five six seven eight")
+    bot.wait_for(lambda e: e["type"] == "text_delta")
     bot.type("later", '{"type":"abort"}')
     bot.wait_for(lambda e: e["type"] == "run_end")
     bot.finish()
-    returned = bot.of("returned")
-    if returned:  # "later" may have gone in already, with a hurry; if not, it comes back
-        assert returned[0]["content"] == [{"type": "text", "text": "later"}]
-    assert bot.of("run_end")[0]["reason"] == "aborted"
+    [returned] = bot.of("returned")
+    assert returned["content"] == [{"type": "text", "text": "later"}]
+    assert [r["reason"] for r in bot.of("run_end")] == ["aborted"]
 
 
 def test_bad_send(akern):
@@ -260,6 +275,23 @@ def test_cut(akern):
     result = text(bot.of("block")[0]["block"])
     assert result.startswith("[exit 0; cut at 100000 of 150000 bytes, all of it in ")
     assert result.endswith("\n" + "x" * 100000)
+
+
+def test_image(akern, tmp_path):
+    """An image a command prints is seen, from a job too; and it is kept as one."""
+    (tmp_path / "a.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    bot = akern()
+    bot.type("!cat a.png")
+    bot.wait_for(lambda e: e["type"] == "run_end")
+    bot.type(call(command="sleep 0.5; cat a.png", wait=0))
+    late = bot.wait_for(lambda e: e["type"] == "message" and "[the job" in json.dumps(e))
+    bot.finish()
+    [results, *_] = [m for m in bot.of("message") if m["source"] == "results"]
+    image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}
+    assert results["message"]["content"][0]["content"] == [
+        {"type": "text", "text": "[exit 0]\n[image/png, 8 bytes]"}, image]
+    assert late["message"]["content"][-1] == image
+    assert json.dumps(image) in json.dumps(events(tmp_path / "s.d/context.jsonl"))
 
 
 def test_subagent(akern, tmp_path):

@@ -1,5 +1,5 @@
 """The model: it talks. On continue it starts a turn: it asks the provider, with
-every message it has heard, in a worker, so it keeps listening, and can stop the
+the context (context.py), in a worker, so it keeps listening, and can stop the
 turn on preempt. It knows nothing of tools; it only keeps the conversation.
 """
 
@@ -7,9 +7,10 @@ import asyncio
 from collections.abc import AsyncIterator
 
 from . import providers
+from .context import Context
 from .events import (
-    ChatMessage, Continue, Error, Event, Message, Preempt, Request, Result, RunStart, Text,
-    TextDelta, ToolResult, ToolUse, TurnEnd, TurnStart, assistant,
+    ChatMessage, Continue, Error, Event, Message, Preempt, Request, Result, Reverted, RunStart,
+    Text, TextDelta, ToolResult, ToolUse, TurnEnd, TurnStart, assistant,
 )
 from .kernel import Bus
 from .prompt import system_prompt
@@ -18,8 +19,8 @@ from .tools import TOOLS
 
 
 async def model(bus: Bus, session: Session) -> AsyncIterator[Event]:
-    context = [e.message for e in session.history if isinstance(e, Message)]  # resuming: the file is the state
-    system = system_prompt()
+    context = Context(session)
+    system = system_prompt(session.context)
     run = turn = 0
     talking: asyncio.Task | None = None  # the turn in flight
     async for event in bus:
@@ -27,20 +28,34 @@ async def model(bus: Bus, session: Session) -> AsyncIterator[Event]:
             case RunStart(run=run):
                 turn = 0
             case Message(message=message):
-                context.append(message)
+                context.add(message)
             case Continue():
                 turn += 1
                 yield TurnStart(run=run, turn=turn)
-                request = Request(model=session.model, session=str(session.path), system=system,
-                                  messages=answered(context), tools=TOOLS)
-                session.request.write_text(request.dump())
-                talking = bus.spawn(relay(providers.stream(session.provider, request), run, turn))
+                talking = bus.spawn(relay(ask(session, context, system), run, turn))
             case Preempt() if talking:
                 talking.cancel()
             case TurnEnd():
                 talking = None
     if talking:
         talking.cancel()
+
+
+async def ask(session: Session, context: Context, system: str) -> AsyncIterator[Event]:
+    """The provider's turn, on the context as it now is. If that is rejected, the
+    context goes back, and the model is told; if nothing changes, the run ends."""
+    try:
+        request = Request(model=session.model, session=str(session.path), system=system,
+                          messages=answered(context.take()), tools=TOOLS)
+        session.request.write_text(request.dump())
+        async for event in providers.stream(session.provider, request):
+            context.accepted()
+            yield event
+    except providers.ProviderError as e:
+        if e.rejected and context.back():
+            yield Reverted(message=f"your context was rejected: {e}. It is back to the last that was not, with what "
+                                   f"came since, long texts cut and images left out. What was rejected is in {context.rejected}")
+        raise
 
 
 async def relay(stream: AsyncIterator[Event], run: int, turn: int) -> AsyncIterator[Event]:
@@ -73,13 +88,13 @@ async def relay(stream: AsyncIterator[Event], run: int, turn: int) -> AsyncItera
     yield TurnEnd(run=run, turn=turn, stop=result.stop, usage=result.usage)
 
 
-INTERRUPTED = "[interrupted: the session ended before this call did]"
+INTERRUPTED = "[interrupted: its result is not here]"
 
 
 def answered(messages: list[ChatMessage]) -> list[ChatMessage]:
     """The conversation, with every tool_use answered in the message after it,
-    as every model's API requires. A session that ended while calls ran never
-    answered them: they are answered here, as interrupted."""
+    as every model's API requires. One whose session ended while it ran, or whose
+    result was edited away, is answered here, as interrupted."""
     def interrupted(ids: list[str]) -> list[ToolResult]:
         return [ToolResult(tool_use_id=id, content=[Text(text=INTERRUPTED)]) for id in ids]
 

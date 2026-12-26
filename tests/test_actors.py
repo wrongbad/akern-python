@@ -7,8 +7,8 @@ import time
 from pathlib import Path
 
 from akern.events import (
-    Abort, Block, Cancel, Continue, Eof, Event, Exit, Hurry, Job, Message, Preempt, Queued,
-    Returned, RunEnd, RunStart, Send, Settled, Text, ToolResult, ToolUse, TurnEnd, assistant, user,
+    Abort, Block, Cancel, Continue, Eof, Event, Exit, Job, Message, Preempt, Queued,
+    Returned, Reverted, RunEnd, Send, Text, ToolResult, ToolUse, TurnEnd, Usage, assistant, user,
 )
 from akern.inbox import Inbox
 from akern.kernel import Kernel
@@ -69,19 +69,18 @@ def test_inbox_a_run(tmp_path):
     asyncio.run(go())
 
 
-def test_inbox_preempt_and_hurry(tmp_path):
+def test_inbox_preempt_and_barge(tmp_path):
     async def go():
         inbox = Alone(Inbox(Session(tmp_path / "s")))
         await inbox.hear(Send(content="go"))
         # a "now" send while the model talks stops it; a plain one waits
         assert await inbox.hear(Send(content="now!", when="now")) == [Queued(when="now", n=1), Preempt()]
-        said = await inbox.hear(calls("slow", "fast"), TurnEnd(run=1, turn=1, stop="tool_use"))
-        assert said == [Hurry()], "a message waits for calls: they are asked to hurry"
-        assert await inbox.hear(result("fast")) == []
-        said = await inbox.hear(Job(call="slow"))
-        assert types(said) == ["message", "continue"]
-        slow, fast, now = said[0].message.content
-        assert said[0].source == "results+inbox"
+        said = await inbox.hear(calls("slow", "fast"), result("fast"), TurnEnd(run=1, turn=1, stop="tool_use"))
+        assert types(said) == ["job", "message", "continue"], "a message does not wait for a call"
+        assert said[0] == Job(call="slow")
+        slow, fast, now = said[1].message.content
+        assert said[1].source == "results+inbox"
+        assert await inbox.hear(Job(call="slow")) == [], "it comes round again, and is nothing new"
         assert slow.tool_use_id == "slow" and slow.text.startswith("[a job now")
         assert fast.tool_use_id == "fast" and now == Text(text="now!")
         # the model ends; the job ends: its result wakes the model, in the same run
@@ -92,13 +91,39 @@ def test_inbox_preempt_and_hurry(tmp_path):
     asyncio.run(go())
 
 
+def test_inbox_meter(tmp_path):
+    """A turn's results end with how full the context is, once, if the provider says."""
+    async def go(usage):
+        inbox = Alone(Inbox(Session(tmp_path / "s")))
+        await inbox.hear(Send(content="go"))
+        one, two = result("one", "1"), result("two", "2")
+        said = await inbox.hear(calls("one", "two"), TurnEnd(run=1, turn=1, stop="tool_use", usage=usage), one, two)
+        assert two.block.content == [Text(text="2")], "the event itself was changed"
+        return [r.text for r in said[0].message.content]
+    usage = Usage(input=10, output=5, cache_read=100, cache_write=20)
+    assert asyncio.run(go(usage)) == ["1", "2\n[context: 135 tokens]"]
+    assert asyncio.run(go(None)) == ["1", "2"]
+
+
+def test_inbox_reverted(tmp_path):
+    """The context went back: the model is told, in the same run."""
+    async def go():
+        inbox = Alone(Inbox(Session(tmp_path / "s")))
+        await inbox.hear(Send(content="go"))
+        said = await inbox.hear(Reverted(message="it went back"), TurnEnd(run=1, turn=1, stop="error"))
+        assert types(said) == ["message", "continue"]
+        assert said[0].message == user(Text(text="[it went back]"))
+        said = await inbox.hear(TurnEnd(run=1, turn=2, stop="error"))
+        assert said[0] == RunEnd(run=1, reason="error")
+    asyncio.run(go())
+
+
 def test_inbox_abort(tmp_path):
     async def go():
         inbox = Alone(Inbox(Session(tmp_path / "s")))
         await inbox.hear(Send(content="go"))
-        await inbox.hear(calls("a"), TurnEnd(run=1, turn=1, stop="tool_use"), Send(content="later"))
-        said = await inbox.hear(Abort())
-        assert said == [Returned(content=[Text(text="later")]), Cancel(call="a")]
+        await inbox.hear(calls("a"), TurnEnd(run=1, turn=1, stop="tool_use"))
+        assert await inbox.hear(Abort()) == [Cancel(call="a")]
         said = await inbox.hear(result("a", "[killed]\n"))
         assert types(said) == ["message", "run_end", "settled"], "the killed call is answered; no continue"
         assert said[1] == RunEnd(run=1, reason="aborted")
@@ -109,7 +134,8 @@ def test_inbox_abort_while_talking(tmp_path):
     async def go():
         inbox = Alone(Inbox(Session(tmp_path / "s")))
         await inbox.hear(Send(content="go"))
-        assert await inbox.hear(Abort()) == [Preempt()]
+        await inbox.hear(Send(content="later"))
+        assert await inbox.hear(Abort()) == [Returned(content=[Text(text="later")]), Preempt()]
         # the provider finished before it was stopped: its calls are cancelled as they come
         assert await inbox.hear(calls("x")) == [Cancel(call="x")]
         said = await inbox.hear(TurnEnd(run=1, turn=1, stop="tool_use"), result("x", "[killed]\n"))

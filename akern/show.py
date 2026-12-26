@@ -12,7 +12,7 @@ import json
 from typing import Any, TextIO
 
 from .events import (
-    Block, Error, Event, Exit, Hello, Job, RunEnd, Send, TextDelta, ToolStart, TurnEnd,
+    Block, Error, Event, Exit, Hello, Job, Reverted, RunEnd, Send, TextDelta, ToolStart, TurnEnd,
 )
 from .kernel import Bus
 
@@ -74,6 +74,8 @@ class Show:
                 status = result.status or "done"
                 return (self.tag(status, GREEN if status == "exit 0" else RED)
                         + self.calls.get(id, result.name or id) + "\n" + self.output(result.text))
+            case Reverted():
+                return self.tag("context", YELLOW) + "rejected; back to the last that was not\n"
             case TurnEnd(stop="aborted"):
                 return self.tag("stopped", YELLOW) + "\n"
             case RunEnd(reason=reason) if reason != "done":
