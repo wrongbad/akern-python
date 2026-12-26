@@ -22,11 +22,12 @@ import threading
 from contextlib import suppress
 from pathlib import Path
 
-from .agent import Agent, Bus, Context, Message
+from .agent import Agent, Bus, Context, blocks
 
 TYPING = sys.stdin.isatty()  # a person is: the terminal shows what they type
 COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
-BLUE, CYAN, GREEN, RED, YELLOW = 34, 36, 32, 31, 33
+BLUE, CYAN, GREEN, RED, YELLOW = "1;34", "1;36", "1;32", "1;31", "1;33"
+GRAY = "90"
 LINES, CHARS = 3, 200  # shown of each end of a long output, whichever is less
 
 
@@ -86,33 +87,45 @@ class Screen:
 
     @staticmethod
     def tag(label, color):
-        return (f"\033[1;{color}m{label}\033[0m" if COLOR else label) + " "
+        return (f"\033[{color}m{label}\033[0m" if COLOR else label) + " "
+
+    @staticmethod
+    def gray(text):
+        return f"\033[{GRAY}m{text}\033[0m" if COLOR else text
+
+    def command_result(self, event) -> str:
+        status, _, out = event["block"]["content"][0]["text"].partition("\n")
+        status, out = status.strip("[]"), out.removesuffix("\n")
+        ended = self.tag(status, GREEN if status == "exit 0" else RED)
+        pid = event.get("pid")
+        label = f"[{pid}]" if pid else event["input"].get("command") or event["name"]
+        ended += f"{label}\n"
+        if not out:
+            return ended
+        lines = out.split("\n")
+        head, tail = "\n".join(lines[:LINES])[:CHARS], "\n".join(lines[-LINES:])[-CHARS:]
+        more = len(out) - len(head) - len(tail)
+        parts = [head, tail] if more > 1 else [out]  # 1 is just a line's end
+        cut = self.tag(f"... {more} more characters in {event['output']}", GREEN).rstrip()
+        out = f"\n{cut}\n       ".join(self.gray(p.replace("\n", "\n       ")) for p in parts)
+        return ended + self.tag("output", GREEN) + out + "\n"
 
     def line(self, event) -> str:
         match event:
             case {"type": "hello", "session": session}:
                 return self.tag("session", GREEN) + session + "\n"
             case {"type": "send", "content": content} if not TYPING:
-                said = " ".join(b.get("text", f"[{b['type']}]") for b in Message.blocks(content))
+                said = " ".join(b.get("text", f"[{b['type']}]") for b in blocks(content))
                 return self.tag("you", BLUE) + said + "\n"
-            case {"type": "tool_start", "input": input}:
-                return self.tag("bash", GREEN) + input["command"] + "\n"
+            case {"type": "tool_start", "input": input, "pid": pid}:
+                return self.tag("bash", GREEN) + f"[{pid}] {input['command']}\n"
             case {"type": "job", "input": input}:
-                return self.tag("background", GREEN) + input["command"] + "\n"
-            case {"type": "block", "name": name, "input": input, "block": block, "output": file}:
-                status, _, out = block["content"][0]["text"].partition("\n")
-                status, out = status.strip("[]"), out.removesuffix("\n")
-                ended = self.tag(status, GREEN if status == "exit 0" else RED)
-                ended += f"{input.get('command') or name}\n"
-                if not out:
-                    return ended
-                lines = out.split("\n")
-                head, tail = "\n".join(lines[:LINES])[:CHARS], "\n".join(lines[-LINES:])[-CHARS:]
-                more = len(out) - len(head) - len(tail)
-                parts = [head, tail] if more > 1 else [out]  # 1 is just a line's end
-                cut = self.tag(f"... {more} more characters in {file}", YELLOW).rstrip()
-                out = f"\n{cut}\n       ".join(p.replace("\n", "\n       ") for p in parts)
-                return ended + self.tag("output", GREEN) + out + "\n"
+                pid = event.get("pid")
+                return (
+                    self.tag("background", GREEN) + (f"[{pid}]" if pid else input["command"]) + "\n"
+                )
+            case {"type": "block"}:
+                return self.command_result(event)
             case {"type": "thinking"}:
                 return self.tag("thinking", CYAN) + "\n"
             case {"type": "turn_end", "stop": "aborted" | "max_tokens" | "refusal" as stop}:

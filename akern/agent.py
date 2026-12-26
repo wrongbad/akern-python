@@ -71,22 +71,21 @@ class Bus:
                     return
 
 
-class Message:
-    """What the conversation is made of: {"role": ..., "content": [block, ...]}, a dict
-    as Anthropic's API has it."""
+def text(value) -> dict:
+    return {"type": "text", "text": value}
 
-    @staticmethod
-    def text(text) -> dict:
-        return {"type": "text", "text": text}
 
-    @staticmethod
-    def blocks(content) -> list:
-        """Content may be a plain string, as APIs allow, and as one writes by hand."""
-        return [Message.text(content)] if isinstance(content, str) else content
+def blocks(content) -> list:
+    """A hand-edited message may contain a plain string instead of a list of blocks."""
+    return [text(content)] if isinstance(content, str) else content
 
-    @staticmethod
-    def uses(message) -> list:
-        return [b for b in message["content"] if b["type"] == "tool_use"]
+
+def tool_uses(message) -> list:
+    return [b for b in message["content"] if b["type"] == "tool_use"]
+
+
+def tool_result(call_id, *content) -> dict:
+    return {"type": "tool_result", "tool_use_id": call_id, "content": list(content)}
 
 
 class Call:
@@ -98,49 +97,48 @@ class Call:
         self.id, self.name, self.input = use["id"], use["name"], use["input"]
         name = re.sub(r"[^A-Za-z0-9_-]", "_", self.id)  # an id comes from a model
         self.output = bus.dir / "calls" / f"{name}.out"
-        self.patience = asyncio.timeout(None)  # when it is over, it goes on as a job
+        self.timeout = asyncio.timeout(None)  # when it is over, it goes on as a job
         self.process = None
         self.result = None  # its answer: what it printed, or a note
 
     def say(self, type, **fields):
+        if self.process is not None:
+            fields["pid"] = self.process.pid
         self.bus.say(type, call=self.id, name=self.name, input=self.input, **fields)
-
-    def answer(self, *content) -> dict:
-        return {"type": "tool_result", "tool_use_id": self.id, "content": list(content)}
 
     def hurry(self):
         with suppress(RuntimeError):  # it has not started yet, or is over
-            self.patience.reschedule(0)
+            self.timeout.reschedule(0)
 
     def printed(self, status) -> list:
         """What it printed, as the model sees it: text, all of it, or an image; anything
         else is only named."""
         if (size := self.output.stat().st_size) > HUGE:
-            return [Message.text(f"[{status}]\n[{size} bytes, not shown. It is in {self.output}]")]
+            return [text(f"[{status}]\n[{size} bytes, not shown. It is in {self.output}]")]
         data = self.output.read_bytes()
         for kind, magic in IMAGES.items():
             if re.match(magic, data):
                 encoded = base64.b64encode(data).decode()
                 source = {"type": "base64", "media_type": kind, "data": encoded}
-                note = Message.text(f"[{status}]\n[{kind}, {len(data)} bytes]")
+                note = text(f"[{status}]\n[{kind}, {len(data)} bytes]")
                 return [note, {"type": "image", "source": source}]
         shown = data.decode(errors="replace")
         if "\0" in shown or shown.count("\ufffd") * 8 > len(shown):  # a stray byte is still text
             shown = f"[{len(data)} bytes, not text, not shown. It is in {self.output}]"
-        return [Message.text(f"[{status}]\n{shown}")]
+        return [text(f"[{status}]\n{shown}")]
 
     async def kill(self):
         """SIGTERM to all it started, and in a moment, SIGKILL to what is left."""
-        with suppress(ProcessLookupError, PermissionError):  # none is
+        with suppress(ProcessLookupError, PermissionError):
             os.killpg(self.process.pid, signal.SIGTERM)
             try:
                 for _ in range(20):
                     await asyncio.sleep(GRACE / 20)
-                    os.killpg(self.process.pid, 0)  # is any?
+                    os.killpg(self.process.pid, 0)  # Does the process group still exist?
             finally:
                 os.killpg(self.process.pid, signal.SIGKILL)
 
-    async def live(self):
+    async def run(self):
         """Worker: from its start to its end. Cancelled, it is killed."""
         status = "not run"
         try:
@@ -148,7 +146,7 @@ class Call:
                 raise ValueError(f"no tool named {self.name}")
             if not self.input.get("command"):
                 raise ValueError("no command given")
-            self.patience = asyncio.timeout(self.input.get("wait"))
+            self.timeout = asyncio.timeout(self.input.get("wait"))
             with self.output.open("wb") as out:
                 self.process = await asyncio.create_subprocess_exec(
                     SHELL,
@@ -160,9 +158,9 @@ class Call:
                     start_new_session=True,
                 )
             pid = self.process.pid
-            self.say("tool_start", pid=pid)
+            self.say("tool_start")
             try:
-                async with self.patience:
+                async with self.timeout:
                     await self.process.wait()
             except TimeoutError:
                 note = (
@@ -170,7 +168,7 @@ class Call:
                     f"Its output: {self.output}. "
                     f"Its process group is {pid}; to stop it: kill -- -{pid}]"
                 )
-                self.say("job", block=self.answer(Message.text(note)))
+                self.say("job", block=tool_result(self.id, text(note)))
                 await self.process.wait()
             code = self.process.returncode
             status = f"exit {code if code >= 0 else 128 - code}"
@@ -180,7 +178,9 @@ class Call:
             status = "killed"
             if self.process:
                 await self.kill()
-        self.say("block", block=self.answer(*self.printed(status)), output=str(self.output))
+        self.say(
+            "block", block=tool_result(self.id, *self.printed(status)), output=str(self.output)
+        )
 
 
 class Context:
@@ -193,14 +193,14 @@ class Context:
         self.file = bus.dir / "context.jsonl"
         self.good = bus.dir / "context.jsonl.ok"
         self.failed = bus.dir / "context.jsonl.failed"
-        self.new = []
+        self.pending = []
         for event in bus.history:
             if event["type"] == "message":
-                self.new.append(event["message"])
+                self.pending.append(event["message"])
             elif event["type"] == "turn_start" and self.file.exists():
-                self.new = []  # they are in the file
-        if self.new:
-            self.interrupt(self.new[-1])
+                self.pending = []  # they are in the file
+        if self.pending:
+            self.interrupt(self.pending[-1])
 
     @staticmethod
     def meter(turn_end) -> str:
@@ -210,28 +210,29 @@ class Context:
 
     def interrupt(self, message):
         """Answers its calls, which will get no other answer: APIs require one."""
-        note = Message.text("[interrupted: its result is not here]")
-        if answers := [Call(self.bus, use).answer(note) for use in Message.uses(message)]:
-            self.new.append({"role": "user", "content": answers})
+        note = text("[interrupted: its result is not here]")
+        answers = [tool_result(use["id"], note) for use in tool_uses(message)]
+        if answers:
+            self.pending.append({"role": "user", "content": answers})
 
-    def take(self) -> list:
-        """The messages to send."""
+    def load(self) -> list:
+        """Append pending messages to the edited file and load the full conversation."""
         lines = self.file.read_bytes().splitlines() if self.file.exists() else []
-        lines += map(dump, self.new)
-        self.new = []
+        lines += map(dump, self.pending)
+        self.pending = []
         self.file.write_bytes(b"\n".join([*lines, b""]))
         messages = [json.loads(line) for line in lines]
         for message in messages:
-            message["content"] = Message.blocks(message["content"])
+            message["content"] = blocks(message["content"])
             for block in message["content"]:
                 if block["type"] == "tool_result":
-                    block["content"] = Message.blocks(block["content"])
+                    block["content"] = blocks(block["content"])
         return messages
 
-    def keep(self):
-        self.good.write_bytes(self.file.read_bytes() + b"\n".join([*map(dump, self.new), b""]))
+    def checkpoint(self):
+        self.good.write_bytes(self.file.read_bytes() + b"\n".join([*map(dump, self.pending), b""]))
 
-    def go_back(self):
+    def restore(self):
         self.file.replace(self.failed)
         self.good.replace(self.file)
         self.interrupt(json.loads(self.file.read_bytes().splitlines()[-1]))
@@ -246,11 +247,11 @@ class Agent:
         self.bus = bus
         self.context = Context(bus)
         self.system = system_prompt(self.context.file)
-        self.sent = []  # what waits to go in: what was typed,
-        self.news = []  # and jobs' late results
+        self.inbox = []
+        self.job_results = []
         self.calls = {}  # the calls of the last turn, by id, in order
         self.jobs = {}  # calls answered by a note, that still run
-        self.talking = None  # the model's turn, while it lasts
+        self.turn_task = None  # the model's turn, while it lasts
         self.turns = 0  # of this run
         self.meter = ""  # how full the context was, after the model's last reply
         for event in bus.history:
@@ -274,7 +275,7 @@ class Agent:
                 "effort": EFFORT,
                 "session": str(self.bus.session),
                 "system": self.system,
-                "messages": self.context.take(),
+                "messages": self.context.load(),
                 "tools": [shell_tool(SHELL)],
             }
             (self.bus.dir / "request.json").write_bytes(dump(request))
@@ -286,12 +287,12 @@ class Agent:
                     said += event.get("text", "")
                     self.bus.say(**event)
         except asyncio.CancelledError:
-            stop, message["content"] = "aborted", [Message.text(said)] if said else []
+            stop, message["content"] = "aborted", [text(said)] if said else []
         except Exception as e:  # noqa: BLE001 - whatever is wrong, the context goes back
             why = str(e) if isinstance(e, providers.ProviderError) else repr(e)
             self.bus.say("error", where="provider", message=why)
             if self.context.good.exists():
-                self.context.go_back()
+                self.context.restore()
                 note = f"The context is back to before it; what failed is in {self.context.failed}"
                 self.bus.say("send", content=f"[your next turn failed: {why}. {note}]")
         if stop != "tool_use":
@@ -300,39 +301,60 @@ class Agent:
             self.bus.say("message", message=message)
         self.bus.say("turn_end", stop=stop, usage=usage, limit=limit)
 
+    def next_message(self) -> dict | None:
+        """On abort, record tool results and leave any new input for the next run."""
+        results = [call.result for call in self.calls.values()]
+        self.calls = {}
+        content = results.copy()
+        if not self.aborted:
+            content.extend(self.inbox)
+            content.extend(self.job_results)
+            self.inbox, self.job_results = [], []
+        if not content:
+            return None
+
+        if self.meter:
+            note = text(f"[{self.meter}]")
+            if results:
+                results[-1]["content"].append(note)
+            else:
+                content.insert(0, note)
+        return {"role": "user", "content": content}
+
+    def start_turn(self):
+        self.turns += 1
+        self.bus.say("turn_start", turn=self.turns)
+        # Enter talk() before cancellation is possible so it always emits turn_end.
+        self.turn_task = self.bus.workers.create_task(self.talk(), eager_start=True)
+
+    def end_run(self):
+        reason = "error" if self.failed else "done"
+        if self.aborted:
+            self.failed = False
+            reason = "aborted"
+        self.bus.say("run_end", reason=reason)
+        self.running = self.aborted = False
+
     def go_on(self):
         if pending := self.pending():
-            if (self.sent or self.news) and not self.aborted:
+            if (self.inbox or self.job_results) and not self.aborted:
                 for call in pending:
                     call.hurry()
             return
-        if not self.running and (self.sent or self.news):
+
+        if not self.running and (self.inbox or self.job_results):
             self.running, self.aborted, self.turns = True, False, 0
             self.bus.say("run_start")
-        results = [call.result for call in self.calls.values()]
-        self.calls = {}
-        due = [*results]
-        if not self.aborted:
-            due += self.sent + self.news
-            self.sent, self.news = [], []
-        if self.meter and results:
-            results[-1]["content"].append(Message.text(f"[{self.meter}]"))
-        elif self.meter and due:
-            due.insert(0, Message.text(f"[{self.meter}]"))
-        if due:
-            message = {"role": "user", "content": due}
-            self.context.new.append(message)
+
+        message = self.next_message()
+        if message:
+            self.context.pending.append(message)
             self.bus.say("message", message=message)
-        if due and not self.aborted:
-            self.turns += 1
-            self.bus.say("turn_start", turn=self.turns)
-            # at once: stopped right away, it still says its last
-            self.talking = self.bus.workers.create_task(self.talk(), eager_start=True)
+
+        if message and not self.aborted:
+            self.start_turn()
         elif self.running:
-            self.failed = self.failed and not self.aborted
-            reason = "aborted" if self.aborted else "error" if self.failed else "done"
-            self.bus.say("run_end", reason=reason)
-            self.running = self.aborted = False  # and if more is due, hearing that goes on
+            self.end_run()
         elif self.eof and not self.jobs:
             self.bus.say("exit")
 
@@ -340,32 +362,32 @@ class Agent:
         """Hears an event; then goes on, if there is anything to go on with."""
         match event:
             case {"type": "send", "content": content}:
-                self.sent += Message.blocks(content)
-                if event.get("when") == "now" and self.talking:
-                    self.talking.cancel()
+                self.inbox += blocks(content)
+                if event.get("when") == "now" and self.turn_task:
+                    self.turn_task.cancel()
             case {"type": "abort"}:
                 self.aborted = True
-                self.sent = []
+                self.inbox = []
                 for call in self.pending():
                     call.task.cancel()
                 if event.get("jobs"):
                     for call in self.jobs.values():
                         call.task.cancel()
-                    self.jobs = {}  # their results are not news
-                if self.talking:
-                    self.talking.cancel()
+                    self.jobs = {}  # Ignore results from cancelled jobs.
+                if self.turn_task:
+                    self.turn_task.cancel()
             case {"type": "message", "message": {"role": "assistant"} as message}:
-                self.context.new.append(message)
-                for use in Message.uses(message):
+                self.context.pending.append(message)
+                for use in tool_uses(message):
                     call = self.calls[use["id"]] = Call(self.bus, use)
-                    call.task = self.bus.workers.create_task(call.live(), eager_start=True)
-                    if self.aborted:  # asked for before it was stopped
+                    call.task = self.bus.workers.create_task(call.run(), eager_start=True)
+                    if self.aborted:  # The model requested this call before the abort.
                         call.task.cancel()
             case {"type": "turn_end", "stop": stop}:
-                self.talking, self.failed = None, stop == "error"
+                self.turn_task, self.failed = None, stop == "error"
                 self.meter = Context.meter(event) or self.meter
                 if not self.failed:
-                    self.context.keep()
+                    self.context.checkpoint()
             case {"type": "job", "call": id, "block": note}:
                 self.jobs[id] = self.calls[id]
                 self.calls[id].result = note
@@ -374,10 +396,10 @@ class Agent:
                     del self.jobs[id]
                     first = result["content"][0]
                     first["text"] = f"[the job {id} has ended] {first['text']}"
-                    self.news += result["content"]
+                    self.job_results += result["content"]
                 elif id in self.calls:
                     self.calls[id].result = result
             case {"type": "eof"}:
                 self.eof = True
-        if not self.talking:
+        if not self.turn_task:
             self.go_on()
