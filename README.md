@@ -1,6 +1,6 @@
 # badbot, in Python
 
-A port of [akern-bash](../akern-bash)'s badbot: an agent built as a concurrent
+A port of [akern-bash](https://github.com/wrongbad/akern-bash)'s badbot: an agent built as a concurrent
 actor bus. Read that README for the story of why; this one says how the
 same design reads in Python.
 
@@ -120,7 +120,7 @@ Type, and it answers; type again while it works, and it reads you at its next
 step. `{"type":"send","content":"stop","when":"now"}` interrupts the model;
 `{"type":"abort"}` ends the run (`"jobs":true` kills jobs too). Ctrl-D ends
 once it is done. The session file is every event, one per line; the bash
-version's [events.md](../akern-bash/docs/events.md) lists them.
+version's [events.md](https://github.com/wrongbad/akern-bash/blob/main/docs/events.md) lists them.
 
 | Variable | |
 |---|---|
