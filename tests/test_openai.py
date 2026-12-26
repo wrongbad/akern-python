@@ -1,0 +1,225 @@
+"""The openai provider, against a mock Chat Completions server on 127.0.0.1.
+The first path segment picks the scenario: OPENAI_BASE_URL=http://127.0.0.1:PORT/text."""
+
+import asyncio
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from badbot import providers
+from badbot.events import (
+    Request, Result, Text, TextDelta, ToolResult, ToolUse, TurnEnd, Usage, assistant, user,
+)
+from badbot.model import relay
+from badbot.tools import TOOLS
+
+
+def chunk(delta=None, finish=None):
+    return {"choices": [{"index": 0, "delta": delta or {}, "finish_reason": finish}]}
+
+
+def call(index=None, id=None, name=None, args=None):
+    tc = {k: v for k, v in [("index", index), ("id", id)] if v is not None}
+    tc["function"] = {k: v for k, v in [("name", name), ("arguments", args)] if v is not None}
+    return chunk({"tool_calls": [tc]})
+
+
+USAGE = {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 2, "prompt_tokens_details": {"cached_tokens": 4}}}
+TEXT = [chunk({"role": "assistant", "content": ""}), chunk({"content": "Hel"}), chunk({"content": "lo"}),
+        chunk(finish="stop"), USAGE]
+STREAMS = {
+    "tools": [chunk({"role": "assistant", "content": "Let me look."}), call(0, "call_1", "shell", ""),
+              call(0, args='{"comm'), call(1, "call_2", "shell", '{"command":'), call(0, args='and":"ls"}'),
+              call(1, args='"date","wait":0}'), chunk(finish="tool_calls")],
+    "noindex": [call(id="a", name="shell", args=""), call(args='{"command":'), call(args='"pwd"}'),
+                call(id="b", name="shell", args='{"command":"date"}'), chunk(finish="tool_calls")],
+    "stopcalls": [call(0, "call_9", "shell", '{"command":"true"}'), chunk(finish="stop")],
+}
+
+
+class Mock(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    requests: dict[str, tuple[dict, str]] = {}  # scenario: (body, Authorization)
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        scenario = self.path.strip("/").split("/")[0]
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+        Mock.requests[scenario] = (body, self.headers.get("Authorization", ""))
+        if scenario == "unauthorized":
+            return self.plain(401, {"error": {"message": "Incorrect API key provided: sk-test", "code": "invalid_api_key"}})
+        if scenario == "strerror":
+            return self.plain(404, {"error": "model not found"})
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        nl = "\r\n" if scenario == "crlf" else "\n"
+        prefix = "data:" if scenario == "nospace" else "data: "
+        try:
+            if scenario == "slow":  # some text, then nothing for a long while
+                self.send(prefix + json.dumps(chunk({"content": "partial "})) + nl + nl)
+                self.send(prefix + json.dumps(chunk({"content": "text"})) + nl + nl)
+                time.sleep(20)
+                return
+            self.send(": keep-alive" + nl + nl)
+            for c in STREAMS.get(scenario, TEXT):
+                self.send(prefix + json.dumps(c) + nl + nl)
+            self.send(prefix + "[DONE]" + nl + nl)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def send(self, text):
+        self.wfile.write(text.encode())
+        self.wfile.flush()
+
+    def plain(self, status, obj):
+        data = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+@pytest.fixture(scope="module")
+def server():
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Mock)
+    httpd.daemon_threads = True
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{httpd.server_address[1]}"
+    httpd.shutdown()
+
+
+@pytest.fixture
+def openai(server, monkeypatch):
+    """Runs one turn of the provider against a scenario; returns its events."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+
+    def turn(scenario: str, request: Request = None):
+        monkeypatch.setenv("OPENAI_BASE_URL", f"{server}/{scenario}")
+
+        async def go():
+            return [e async for e in providers.stream("openai", request or REQUEST)]
+        return asyncio.run(go())
+    return turn
+
+
+REQUEST = Request(model="test-model", session="s", system="be brief", messages=[user(Text(text="hi"))], tools=[])
+
+
+@pytest.mark.parametrize("scenario", ["text", "nospace", "crlf"])
+def test_text(openai, scenario):
+    *deltas, result = openai(scenario)
+    assert deltas == [TextDelta(text="Hel"), TextDelta(text="lo")]
+    assert result == Result(stop="end_turn", message=assistant(Text(text="Hello")),
+                            usage=Usage(input=6, output=2, cache_read=4))
+    body, auth = Mock.requests[scenario]
+    assert body["model"] == "test-model" and body["stream"] is True
+    assert body["messages"] == [{"role": "system", "content": "be brief"}, {"role": "user", "content": "hi"}]
+    assert auth == "Bearer sk-test"
+
+
+def test_tools(openai):
+    *_, result = openai("tools")
+    assert result.stop == "tool_use"
+    assert result.message.content == [Text(text="Let me look."),
+                                      ToolUse(id="call_1", name="shell", input={"command": "ls"}),
+                                      ToolUse(id="call_2", name="shell", input={"command": "date", "wait": 0})]
+
+
+def test_noindex(openai):
+    [result] = openai("noindex")
+    assert result.message.content == [ToolUse(id="a", name="shell", input={"command": "pwd"}),
+                                      ToolUse(id="b", name="shell", input={"command": "date"})]
+
+
+def test_stop_with_calls(openai):
+    [result] = openai("stopcalls")
+    assert result.stop == "tool_use" and len(result.message.content) == 1
+
+
+def test_401(openai):
+    with pytest.raises(providers.ProviderError, match="^openai: Incorrect API key"):
+        openai("unauthorized")
+
+
+def test_string_error(openai):
+    with pytest.raises(providers.ProviderError, match="^openai: model not found$"):
+        openai("strerror")
+
+
+def test_request(openai):
+    request = REQUEST.model_copy(update={"tools": TOOLS, "messages": [
+        *REQUEST.messages,
+        assistant(Text(text="ok"), ToolUse(id="t1", name="shell", input={"command": "ls"})),
+        user(ToolResult(tool_use_id="t1", content=[Text(text="[exit 0]\nfile")]), Text(text="thanks"))]})
+    openai("request", request)
+    body, _ = Mock.requests["request"]
+    assert body["messages"][1:] == [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "ok", "tool_calls": [
+            {"id": "t1", "type": "function", "function": {"name": "shell", "arguments": '{"command":"ls"}'}}]},
+        {"role": "tool", "tool_call_id": "t1", "content": "[exit 0]\nfile"},
+        {"role": "user", "content": "thanks"}]
+    [tool] = body["tools"]
+    assert tool["type"] == "function" and tool["function"]["name"] == "shell"
+    assert tool["function"]["parameters"]["required"] == ["command"]
+
+
+def test_stopped(server, monkeypatch):
+    """A turn stopped mid-stream ends aborted, with the text it had so far."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("OPENAI_BASE_URL", f"{server}/slow")
+
+    async def go():
+        said = []
+
+        async def drain():
+            async for event in relay(providers.stream("openai", REQUEST), 1, 1):
+                said.append(event)
+        turn = asyncio.create_task(drain())
+        while len(said) < 2:
+            await asyncio.sleep(0.02)
+        t0 = time.monotonic()
+        turn.cancel()
+        await turn
+        assert time.monotonic() - t0 < 1
+        return said
+
+    *_, message, end = asyncio.run(go())
+    assert message.message == assistant(Text(text="partial text"))
+    assert end == TurnEnd(run=1, turn=1, stop="aborted")
+
+
+def test_kernel(server, badbot):
+    bot = badbot(BADBOT_PROVIDER="openai", BADBOT_MODEL="test-model", OPENAI_API_KEY="sk-test",
+                 OPENAI_BASE_URL=f"{server}/text")
+    bot.type("hi")
+    end = bot.wait_for(lambda e: e["type"] == "run_end")
+    bot.finish()
+    assert end["reason"] == "done"
+    [answer] = [m for m in bot.of("message") if m["source"] == "assistant"]
+    assert answer["message"]["content"] == [{"type": "text", "text": "Hello"}]
+
+
+def test_no_key(monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+
+    async def go():
+        return [e async for e in relay(providers.stream("openai", REQUEST), 1, 1)]
+    error, end = asyncio.run(go())
+    assert error.message == "openai: OPENAI_API_KEY is not set" and end.stop == "error"
+
+
+def test_no_provider():
+    async def go():
+        return [e async for e in relay(providers.stream("nosuch", REQUEST), 1, 1)]
+    error, end = asyncio.run(go())
+    assert error.message == "no provider: nosuch" and end.stop == "error"
