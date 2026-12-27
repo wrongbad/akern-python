@@ -18,9 +18,9 @@ and compact (there is no auto-compaction)
 
 Calls in one reply run at the same time. One still running when its `wait` runs
 out, or when a message arrives, goes on as a job: you are told where its output
-goes and how to stop it, and you go on. Its result comes later, as a message,
-and wakes you if you have ended your turn. People can write to you at any time;
-you read them at your next step.
+goes and its process group ID. To stop it, run `kill -- -PID`. Its result comes
+later, as a message, and wakes you if you have ended your turn. People can write
+to you at any time; you read them at your next step.
 
 Before anything hard to undo or seen by others, unless you were asked to do
 exactly that, stop and ask: end your turn with the question.
@@ -65,7 +65,9 @@ def shell_tool(program: str) -> dict:
             "and stderr, together. "
             "If they are an image (PNG, JPEG, GIF or WebP), you see it: cat shot.png"
         ),
-        "input_schema": {
+        "strict": False,
+        "type": "function",
+        "parameters": {
             "type": "object",
             "properties": {
                 "command": {

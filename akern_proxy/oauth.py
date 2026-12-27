@@ -1,0 +1,98 @@
+"""ChatGPT device authorization. Only the login command prompts a person."""
+
+import base64
+import json
+import time
+
+import httpx
+
+from . import config
+from .bridge import ProviderError
+
+AUTH = "https://auth.openai.com"
+DEVICE = AUTH + "/api/accounts/deviceauth"
+CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
+
+
+def tokens(data, previous=None):
+    previous = previous or {}
+    access = data["access_token"]
+    account = None
+    # Read account metadata from the issuer's response. The backend validates the token.
+    for token in (data.get("id_token"), access):
+        if token and token.count(".") == 2:
+            claims = json.loads(base64.urlsafe_b64decode(token.split(".")[1] + "==="))
+            account = claims.get("https://api.openai.com/auth", {}).get("chatgpt_account_id")
+            if account:
+                break
+    result = {
+        "access_token": access,
+        "refresh_token": data.get("refresh_token") or previous.get("refresh_token"),
+        "account_id": account or previous.get("account_id"),
+    }
+    if not all(result.values()):
+        raise ValueError("Incomplete ChatGPT credentials. Please log in again.")
+    if data.get("expires_in"):
+        result["expires_at"] = int(time.time()) + int(data["expires_in"])
+    return result
+
+
+def login():
+    with httpx.Client(timeout=30) as client:
+        code = (
+            client.post(DEVICE + "/usercode", json={"client_id": CLIENT_ID})
+            .raise_for_status()
+            .json()
+        )
+        user_code = code.get("user_code") or code["usercode"]
+        print(
+            f"Open {AUTH}/codex/device and enter {user_code}. Keep this code private.", flush=True
+        )
+        deadline = time.monotonic() + min(int(code.get("expires_in") or 900), 900)
+        while time.monotonic() < deadline:
+            time.sleep(max(1, int(code.get("interval") or 5)))
+            reply = client.post(
+                DEVICE + "/token",
+                json={"device_auth_id": code["device_auth_id"], "user_code": user_code},
+            )
+            if reply.status_code in (403, 404):
+                continue
+            grant = reply.raise_for_status().json()
+            reply = client.post(
+                AUTH + "/oauth/token",
+                data={
+                    "grant_type": "authorization_code",
+                    "client_id": CLIENT_ID,
+                    "redirect_uri": AUTH + "/deviceauth/callback",
+                    "code": grant["authorization_code"],
+                    "code_verifier": grant["code_verifier"],
+                },
+            )
+            return tokens(reply.raise_for_status().json())
+    raise ValueError("Device code expired. Please log in again.")
+
+
+def refresh(name, old):
+    # The refresh token is single-use. Re-read it under the lock in case another
+    # process has already rotated it. A concurrent logout must never be undone.
+    with config.edit() as entries:
+        entry = entries.get(name, {})
+        saved = entry.get("oauth")
+        if not saved or entry.get("base_url") != config.CHATGPT or entry.get("auth") != "oauth":
+            raise ProviderError(f"Run akern-proxy login {name}", status=401)
+        if saved["account_id"] != old["account_id"]:
+            raise ProviderError("ChatGPT account changed during request", status=401)
+        if saved == old:
+            response = httpx.post(
+                AUTH + "/oauth/token",
+                json={
+                    "client_id": CLIENT_ID,
+                    "grant_type": "refresh_token",
+                    "refresh_token": saved["refresh_token"],
+                },
+                timeout=30,
+            )
+            if not response.is_success:
+                raise ProviderError(f"Refresh failed. Run akern-proxy login {name}", status=401)
+            entry["oauth"] = tokens(response.json(), saved)
+        return entry["oauth"]

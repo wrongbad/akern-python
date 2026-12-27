@@ -1,20 +1,11 @@
-"""openai: a provider for OpenAI's Chat Completions API, or any server that
-speaks it (OPENAI_BASE_URL: Ollama, vLLM, OpenRouter, ...). Streams the reply.
-
-    AKERN_PROVIDER=openai AKERN_MODEL=gpt-5 OPENAI_API_KEY=sk-... akern
-
-The model is AKERN_MODEL, else OPENAI_MODEL; AKERN_EFFORT is its reasoning_effort.
-"""
+"""Adapt Chat Completions streams, including OpenRouter reasoning extensions."""
 
 import json
-import os
 from contextlib import suppress
 
 import httpx
 
-from . import ProviderError, failed, patient
-
-LONGEST = 30 * 60  # seconds: it waits 1, 2, 4... for a busy server, and gives up past this
+from .bridge import ProviderError, failed, item_for
 
 STOPS = {
     "stop": "end_turn",
@@ -30,14 +21,15 @@ limits = {}  # by model: the tokens its context holds, or None if the server doe
 
 async def limit(client, base, headers, model) -> int | None:
     """OpenAI does not say; OpenRouter and llama.cpp do, and vLLM, by another name."""
-    if model not in limits:
-        limits[model] = None
+    key = (base, model)
+    if key not in limits:
+        limits[key] = None
         with suppress(httpx.HTTPError, ValueError, KeyError):
             response = await client.get(f"{base}/models", headers=headers, timeout=10)
             for m in response.json()["data"]:
                 if m["id"] == model:
-                    limits[model] = m.get("context_length") or m.get("max_model_len")
-    return limits[model]
+                    limits[key] = m.get("context_length") or m.get("max_model_len")
+    return limits[key]
 
 
 def add(calls, piece):
@@ -49,6 +41,8 @@ def add(calls, piece):
             index = ids.index(id) if id in ids else len(calls)
         else:
             index = max(len(calls) - 1, 0)
+    if type(index) is not int or not 0 <= index < 4096:
+        raise ValueError("invalid tool call index")
     while len(calls) <= index:
         calls.append({"id": "", "name": "", "arguments": ""})
     call, function = calls[index], piece.get("function") or {}
@@ -76,14 +70,6 @@ def think(thoughts, delta):
                         last[name] = value
             else:  # a new one; or encrypted, which comes whole
                 details.append(piece)
-
-
-def arguments(text) -> dict:
-    try:
-        input = json.loads(text)
-    except json.JSONDecodeError:
-        input = None
-    return input if isinstance(input, dict) else {}
 
 
 def joined(content) -> str:
@@ -117,7 +103,7 @@ def chat(message) -> list:
                     "type": "function",
                     "function": {
                         "name": u["name"],
-                        "arguments": json.dumps(u["input"], separators=(",", ":")),
+                        "arguments": u["arguments"],
                     },
                 }
                 for u in uses
@@ -165,6 +151,8 @@ def body(request, model) -> dict:
         "messages": messages,
         "tools": tools,
     }
+    if request["max_tokens"]:
+        body["max_completion_tokens"] = request["max_tokens"]
     if request["effort"]:
         body["reasoning_effort"] = request["effort"]
     return body
@@ -179,14 +167,13 @@ def error_message(body: str) -> str:
         return body.strip()
 
 
-async def ask(request):
-    base = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
-    key = os.environ.get("OPENAI_API_KEY")
+async def stream(request, base, key):
     headers = {"Authorization": f"Bearer {key}"} if key else {}  # a local server needs none
-    model = request["model"] or os.environ.get("OPENAI_MODEL", "")
+    model = request["model"]
 
     text, calls, stop, usage = "", [], None, {}
     thoughts = {}
+    reasoning_sent = False
     # what came that is not the stream: an error body, say; and its kind, if it says
     errors, code = "", None
     try:
@@ -211,7 +198,9 @@ async def ask(request):
                     continue
                 try:
                     chunk = json.loads(line.removeprefix("data:"))
-                except json.JSONDecodeError:  # [DONE]
+                except json.JSONDecodeError:
+                    if line[5:].strip() != "[DONE]":
+                        raise ProviderError("malformed Chat Completions stream") from None
                     continue
                 if error := chunk.get("error"):
                     errors += error_message(json.dumps(chunk))
@@ -230,30 +219,33 @@ async def ask(request):
                     stop = STOPS.get(reason, reason)
                 quiet = not any(thoughts.values())
                 think(thoughts, delta)
-                if quiet and any(thoughts.values()):
-                    yield {"type": "thinking"}
+                if quiet and any(thoughts.values()) and not text:
+                    yield {"type": "start", "item": {"type": "reasoning"}}
                 if said := delta.get("content"):
+                    if not text and thoughts:
+                        reasoning_sent = True
+                        yield {
+                            "type": "done",
+                            "item": item_for({"type": "chat_reasoning", "fields": thoughts}),
+                        }
                     text += said
-                    yield {"type": "text_delta", "text": said}
+                    yield {"type": "delta", "text": said, "item": {"type": "message"}}
             holds = await limit(client, base, headers, model)
     except httpx.TransportError as e:  # no connection, or it broke
         raise ProviderError(f"openai: {e or type(e).__name__}", busy=True) from e
-    if not stop:
+    if errors or not stop:
         raise failed(f"openai: {error_message(errors) or 'the stream ended without a reply'}", code)
 
-    content = [
-        {"type": "tool_use", "id": c["id"], "name": c["name"], "input": arguments(c["arguments"])}
-        for c in calls
-    ]
-    if stop == "end_turn" and calls:  # some say "stop" with calls
-        stop = "tool_use"
     if text:
-        content.insert(0, {"type": "text", "text": text})
+        yield {"type": "done", "item": item_for({"type": "text", "text": text})}
+    if thoughts and not reasoning_sent:
+        yield {"type": "done", "item": item_for({"type": "chat_reasoning", "fields": thoughts})}
+    for call in calls:
+        yield {"type": "done", "item": item_for({"type": "tool_use", **call})}
     cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
     yield {
         "type": "result",
         "stop": stop,
-        "message": {"role": "assistant", "content": content, "openai": thoughts},
         "usage": {
             "input": (usage.get("prompt_tokens") or 0) - cached,
             "cache_read": cached,
@@ -261,7 +253,3 @@ async def ask(request):
         },
         "limit": holds,
     }
-
-
-def stream(request):
-    return patient(ask, request, LONGEST)

@@ -1,1 +1,1 @@
-"""akern: an agent as a concurrent actor bus. kernel.py is the bus."""
+"""akern: a shell agent with a resumable session log."""
