@@ -2,7 +2,10 @@
 
 import base64
 import json
+import os
+import sys
 import time
+import webbrowser
 
 import httpx
 
@@ -37,7 +40,27 @@ def tokens(data, previous=None):
     return result
 
 
-def login():
+def show_device_login(code, *, browser=True):
+    url = f"{AUTH}/codex/device"
+    tty = sys.stdout.isatty()
+    link = url
+    if tty and os.environ.get("TERM") != "dumb" and "NO_COLOR" not in os.environ:
+        link = f"\033]8;;{url}\033\\{url}\033]8;;\033\\"
+    print(f"Open this page to sign in:\n{link}\nEnter {code}. Keep this code private.", flush=True)
+    if (not browser or not tty or os.getenv("AKERN_NO_BROWSER")
+            or any(os.getenv(k) for k in ("SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY", "CI"))):
+        return
+    if sys.platform not in ("darwin", "win32") and not (
+        os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")
+    ):
+        return
+    try:
+        webbrowser.open(url, new=2)
+    except (OSError, webbrowser.Error):
+        pass  # The plain URL is always available.
+
+
+def login(*, browser=True):
     with httpx.Client(timeout=30) as client:
         code = (
             client.post(DEVICE + "/usercode", json={"client_id": CLIENT_ID})
@@ -45,9 +68,7 @@ def login():
             .json()
         )
         user_code = code.get("user_code") or code["usercode"]
-        print(
-            f"Open {AUTH}/codex/device and enter {user_code}. Keep this code private.", flush=True
-        )
+        show_device_login(user_code, browser=browser)
         deadline = time.monotonic() + min(int(code.get("expires_in") or 900), 900)
         while time.monotonic() < deadline:
             time.sleep(max(1, int(code.get("interval") or 5)))

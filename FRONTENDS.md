@@ -45,7 +45,7 @@ work. The `exit` command terminates immediately.
 | send, accepted, rejected | id for submitted prompts, content on send, reason on rejection |
 | run_start, run_end | reason on end (done, aborted, error) |
 | turn_start, turn_end | turn on start, stop and usage on end |
-| thinking, text_delta | text on delta |
+| thinking, text_delta | optional provider summary on thinking, text on delta |
 | tool_start, job, block | call, input, pid when available, block and output path on completion |
 | retry, error | message |
 | exit | end of session process |

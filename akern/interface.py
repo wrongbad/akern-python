@@ -73,11 +73,20 @@ class _Finished(Exception):
 class Agent:
     """One in-process conversation. Submit commands on the event loop running serve."""
 
-    def __init__(self, path, cwd=None):
+    def __init__(self, path, cwd=None, *, model=None, repair=None):
+        self.model = agent.MODEL if model is None else model
+        self.repair = repair
+        self._session = None
         self.path = Path(path).absolute()
         self.cwd = cwd or Path.cwd()
         self._incoming = asyncio.Queue()
         self._closed = False
+
+    def set_model(self, model):
+        """Change the model for subsequent turns, including shell subagents."""
+        self.model = model
+        if self._session is not None:
+            self._session.model = model
 
     @property
     def closed(self):
@@ -103,7 +112,9 @@ class Agent:
         """Publish dicts in log order to a synchronous callback. Return the exit code."""
         failed = False
         with self.path.open("ab", buffering=0) as log:
-            session = agent.Session(log, self.cwd)
+            session = self._session = agent.Session(log, self.cwd)
+            session.model = self.model
+            session.repair = self.repair
 
             async def receive():
                 while True:

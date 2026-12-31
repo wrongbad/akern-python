@@ -35,7 +35,8 @@ def login(args):
             entry = config.endpoint(protocol, input("Base URL: ").strip())
     if entry.get("auth") == "oauth":
         print(f"Signing in to ChatGPT for {name}")
-        fresh = {**config.BUILTINS["chatgpt"], "oauth": oauth.login()}
+        tokens = oauth.login(browser=False) if getattr(args, "no_browser", False) else oauth.login()
+        fresh = {**config.BUILTINS["chatgpt"], "oauth": tokens}
     else:
         fresh = config.endpoint(entry["protocol"], entry["base_url"])
         print(f"{name} uses {fresh['protocol']} at {fresh['base_url']}")
@@ -53,7 +54,8 @@ def login(args):
         if entries.get(name) != previous:
             raise ValueError("Connection changed while signing in. Please try again.")
         entries[name] = fresh
-    print(f"Saved. Use AKERN_MODEL={name}/MODEL")
+    if not os.getenv("AKERN_TUI_LOGIN"):
+        print(f"Saved. Use AKERN_MODEL={name}/MODEL")
 
 
 def claude_status():
@@ -74,7 +76,7 @@ def claude_status():
                 return "not signed in"
     except FileNotFoundError:
         return "CLI not installed"
-    except OSError, ValueError, subprocess.TimeoutExpired:
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         pass
     return "could not check login"
 
@@ -134,9 +136,9 @@ def status(name):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("login", help="add a connection or renew credentials").add_argument(
-        "name", nargs="?"
-    )
+    sign_in = commands.add_parser("login", help="add a connection or renew credentials")
+    sign_in.add_argument("name", nargs="?")
+    sign_in.add_argument("--no-browser", action="store_true", help="print the device URL only")
     commands.add_parser("logout", help="remove a saved connection").add_argument("name")
     commands.add_parser("status", help="show connection and login status").add_argument(
         "name", nargs="?"

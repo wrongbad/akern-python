@@ -41,6 +41,8 @@ def dump(value) -> bytes:
 class Session:
     def __init__(self, log, cwd=None):
         self.cwd = cwd or Path.cwd()
+        self.model = MODEL
+        self.repair = None
         self.log = log
         self.events = asyncio.Queue()
         self.path = Path(log.name)
@@ -192,6 +194,7 @@ class Call:
                 stderr=out,
                 start_new_session=True,
                 cwd=self.session.cwd,
+                env={**os.environ, "AKERN_MODEL": self.session.model},
             )
         self.say("tool_start")
 
@@ -312,7 +315,7 @@ class Context:
 
     def request(self):
         request = {
-            "model": MODEL,
+            "model": self.session.model,
             **({"reasoning": {"effort": EFFORT}} if EFFORT else {}),
             "instructions": self.system,
             "prompt_cache_key": self.session.cache_key,
@@ -339,7 +342,28 @@ class Context:
     async def turn(self):
         """Checkpoint the reply before the requested commands can edit the context."""
         try:
-            output, end = await responses.respond(self.request(), self.session.say)
+            request = self.request()
+            while True:
+                try:
+                    output, end = await responses.respond(request, self.session.say)
+                    break
+                except responses.ProviderError as error:
+                    if not self.session.repair:
+                        raise
+                    try:
+                        model = await self.session.repair(error)
+                    except asyncio.CancelledError:
+                        self.session.say("turn_end", stop="aborted", usage={}, limit=None)
+                        return []
+                    if model is False:
+                        # Explicit cancellation must not trigger automatic context recovery.
+                        self.session.say("turn_end", stop="aborted", usage={}, limit=None)
+                        return []
+                    if not model:
+                        raise
+                    self.session.model = request["model"] = model
+                    (self.session.dir / "request.json").write_bytes(dump(request))
+
             calls = [item for item in output if item["type"] == "function_call"]
             if any(
                 not all(
@@ -365,7 +389,7 @@ class Context:
 
 async def run(session, workers):
     context = Context(session)
-    session.say("hello", session=str(session.path), model=MODEL, prompt_cache_key=session.cache_key)
+    session.say("hello", session=str(session.path), model=session.model, prompt_cache_key=session.cache_key)
     session.say("system", content=context.system)
 
     model_task = None

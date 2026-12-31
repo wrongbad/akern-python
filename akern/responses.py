@@ -18,9 +18,10 @@ BUSY = (
 class ProviderError(Exception):
     """A turn that failed. Busy: asking again in a moment may help."""
 
-    def __init__(self, message: str, busy: bool = False):
+    def __init__(self, message: str, busy: bool = False, code=None):
         super().__init__(message)
         self.busy = busy
+        self.code = code
 
 
 def failed(message: str, code: int | str | None) -> ProviderError:
@@ -30,7 +31,7 @@ def failed(message: str, code: int | str | None) -> ProviderError:
     else:
         busy = code in BUSY
     why = message.lower()
-    return ProviderError(message, busy or "overloaded" in why or "in-flight" in why)
+    return ProviderError(message, busy or "overloaded" in why or "in-flight" in why, code)
 
 
 def finish(response):
@@ -92,6 +93,15 @@ async def respond(request, say):
                                 if response["status"] != event["type"].split(".")[1]:
                                     raise ProviderError("inconsistent response status")
                                 output, end = finish(response)
+                                for item in output:
+                                    if item["type"] == "reasoning":
+                                        summary = "\n".join(
+                                            part["text"] for part in item.get("summary") or []
+                                            if isinstance(part, dict) and part.get("type") == "summary_text"
+                                            and isinstance(part.get("text"), str)
+                                        )
+                                        if summary:
+                                            say("thinking", summary=summary)
                                 if not said:
                                     for item in output:
                                         if item["type"] == "message":

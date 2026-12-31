@@ -8,13 +8,13 @@ or `CLAUDE.md` from the repository root down to your working directory.
 
 ## Get started
 
-Install with [uv](https://docs.astral.sh/uv/) and choose a model your account supports.
+For guided setup, use [the interactive frontend](#choose-a-frontend). For the plain CLI, install with [uv](https://docs.astral.sh/uv/) and choose a model your account supports.
 
 ```bash
 git clone https://github.com/wrongbad/akern-python
 uv tool install -e ./akern-python
 akern-proxy login chatgpt
-export AKERN_MODEL=chatgpt/gpt-5.5
+export AKERN_MODEL='chatgpt/YOUR_MODEL_ID'
 akern
 ```
 
@@ -40,12 +40,35 @@ For interactive editing, install the optional frontend from this checkout.
     uv tool install --force -e '.[tui]'
     akern-tui review
 
-The editor and transcript have separate buffers. Enter sends, Alt+Enter inserts
-a newline, and Up/Down navigate lines and history. Page Up/Down scroll the
-transcript. Ctrl+C clears a draft, aborts foreground work, or quits when idle.
-Ctrl+D on an empty draft waits for completion. Ctrl+Q exits immediately.
-The visible transcript keeps the last 200,000 characters of this run.
-Earlier prompts are available through history. The full log remains on disk.
+The interactive frontend uses normal terminal scrollback. On first use it
+guides you through choosing a connection, signing in and searching available
+models. Type words to filter, use the arrows and Enter to pick, or Alt+Enter
+to use the exact ID you typed. Discovery depends on the provider. Manual entry
+also works when a provider has no catalog.
+
+- Commands leave one compact line with exit status and output line count.
+  Ctrl+O or `/details` opens recent activity. Select a heading with ↑↓,
+  press Enter to expand or collapse, page through output with PgUp/PgDn,
+  and press q to return to your draft. The viewer takes a snapshot when opened.
+  It retains up to 100 recent entries within a roughly 12-million-character budget.
+  The session keeps the original command files under `SESSION.d/calls/`.
+  Thinking headings appear only for provider-supplied reasoning summaries.
+- `/model` changes the model for the next turn. `/login` renews local credentials.
+- `/help` shows shortcuts. Enter sends and Alt+Enter adds a newline to a draft.
+- Ctrl+C clears the draft, aborts work or quits when idle. Ctrl+D on an empty
+  draft finishes outstanding work. Ctrl+Q exits immediately.
+
+The TUI remembers your selection under `~/.config/akern/` (or XDG_CONFIG_HOME),
+separately for each remote endpoint. AKERN_MODEL takes priority at launch.
+The plain CLI and ACP keep using the environment. If authentication expires
+or a model is rejected, choose a repair and retry without retyping the prompt.
+Changing providers before retrying sends the existing context to the new provider.
+For AKERN_BASE_URL, sign in at the remote service. With akbox, use
+`akbox proxy login chatgpt` on the host, then retry in the same session.
+
+ChatGPT device login prints a clickable URL and opens the page on a local
+graphical terminal. Use `akern-proxy login chatgpt --no-browser` or set
+`AKERN_NO_BROWSER=1` to keep it manual. SSH and piped output skip auto-open.
 
 For an ACP v1 or v2 preview client, set the stdio agent command to `akern-acp`.
 It uses the same environment and executes commands in the requested working
