@@ -158,7 +158,7 @@ raise SystemExit(main())
                           for u in self.updates() if u.get("status") == "completed"))
 
     async def test_invalid_acp_requests(self):
-        await self.rpc("initialize", protocolVersion=1, info=dict(name="test", version="1"))
+        await self.rpc("initialize", protocolVersion=0, info=dict(name="test", version="1"))
         self.assertEqual(self.out[-1]["error"]["code"], -32022)
         sid = await self.session()
         await self.rpc("session/new", cwd=".")
@@ -190,3 +190,49 @@ raise SystemExit(main())
             keys.send_text("\x04")
             self.assertEqual(await asyncio.wait_for(task, 3), 0)
         self.assertEqual([e["content"] for e in core.history() if e["type"] == "send"], ["test界aZc"])
+
+    async def test_zed_initialize_and_prompt_v1(self):
+        await self.rpc("initialize", 0, protocolVersion=1, clientCapabilities={},
+                       clientInfo={"name": "Zed", "version": "test"})
+        result = self.out[-1]["result"]
+        self.assertEqual(result["protocolVersion"], 1)
+        self.assertTrue(result["agentCapabilities"]["loadSession"])
+        self.assertEqual(result["agentInfo"]["name"], "akern")
+        await self.rpc("session/new", cwd=str(self.root), mcpServers=[])
+        sid = self.out[-1]["result"]["sessionId"]
+        await self.rpc("session/prompt", 2, sessionId=sid, prompt=[acp.text("hi")])
+        await self.until(lambda: any(r.get("id") == 2 for r in self.out))
+        self.assertEqual(self.out[-1]["result"], {"stopReason": "end_turn"})
+        self.assertEqual([u["sessionUpdate"] for u in self.updates()], ["agent_message_chunk"])
+        await self.rpc("session/close", sessionId=sid)
+        await self.rpc("session/load", sessionId=sid, cwd=str(self.root), mcpServers=[])
+        self.assertEqual([u["sessionUpdate"] for u in self.updates()][-2:],
+                         ["user_message_chunk", "agent_message_chunk"])
+        self.assertEqual(self.out[-1]["result"], {})
+
+    async def test_v1_cancel(self):
+        started = asyncio.Event()
+
+        async def slow(request, say):
+            started.set()
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                return done("aborted")
+
+        with patch.object(responses, "respond", slow):
+            await self.rpc("initialize", protocolVersion=1)
+            await self.rpc("session/new", cwd=str(self.root), mcpServers=[])
+            sid = self.out[-1]["result"]["sessionId"]
+            await self.rpc("session/prompt", 3, sessionId=sid, prompt=[acp.text("hi")])
+            await asyncio.wait_for(started.wait(), 2)
+            self.assertFalse(any(r.get("id") == 3 for r in self.out))
+            await self.rpc("session/cancel", None, sessionId=sid)
+            await self.until(lambda: any(r.get("id") == 3 for r in self.out))
+            self.assertEqual(self.out[-1]["result"], {"stopReason": "cancelled"})
+
+    async def test_v2_never_silently_downgrades(self):
+        await self.rpc("initialize", protocolVersion=2, clientInfo={"name":"Zed", "version":"test"})
+        self.assertEqual(self.out[-1]["error"]["code"], -32602)
+        await self.rpc("initialize", protocolVersion=2, info={"name":"Zed", "version":"test"})
+        self.assertEqual(self.out[-1]["result"]["protocolVersion"], 2)

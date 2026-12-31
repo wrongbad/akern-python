@@ -1,4 +1,4 @@
-"""ACP v2 preview over stdio. This agent executes shell commands without approval."""
+"""ACP v1 and v2 preview over stdio. This agent executes shell commands without approval."""
 
 import argparse
 import asyncio
@@ -163,6 +163,53 @@ class Conversation:
         await self.task
 
 
+class ConversationV1(Conversation):
+    """ACP 1 keeps a prompt request open until foreground work finishes."""
+
+    active_request = None
+
+    def prompt(self, request, params):
+        if self.pending or self.active_request is not None:
+            raise Failure(-32600, "A prompt is already running in this session")
+        content = prompt_text(params.get("prompt"))
+        ident = self.core.submit(dict(type="send", content=content))
+        self.pending[ident] = [request]
+
+    def reject(self, ident):
+        for request in self.pending.pop(ident, []):
+            self.server.reply(request, dict(stopReason="cancelled"))
+        self.inputs.pop(ident, None)
+
+    def state(self, reason=None):
+        if reason is None or self.active_request is None:
+            return
+        request, self.active_request = self.active_request, None
+        if reason == "error":
+            self.server.error(request, -32603, self.error or "Agent failed")
+        else:
+            self.server.reply(request, dict(stopReason=reason))
+
+    def emit(self, event):
+        if event["type"] == "accepted":
+            self.index += 1
+            ident = event["id"]
+            content = self.inputs.pop(ident)
+            if ident in self.pending:
+                self.active_request = self.pending.pop(ident)[0]
+            else:  # session/load replays the user's messages. Live turns don't echo.
+                self.update("user_message_chunk", content=text(content))
+            return
+        super().emit(event)
+
+    def update(self, update_kind, **data):
+        if update_kind == "tool_call_update":
+            if "title" in data:
+                update_kind = "tool_call"
+            if data.get("status") == "cancelled":
+                data["status"] = "failed"
+        super().update(update_kind, **data)
+
+
 def directory(value):
     if not isinstance(value, str) or not Path(value).is_absolute() or not Path(value).is_dir():
         raise ValueError("cwd must be an existing absolute directory")
@@ -174,7 +221,7 @@ class Server:
         self.root = root
         self.write = write
         self.sessions = {}
-        self.initialized = False
+        self.version = None
 
     def reply(self, request, result):
         self.write(dict(jsonrpc="2.0", id=request, result=result))
@@ -197,7 +244,11 @@ class Server:
 
     def open(self, params, new):
         cwd = directory(params.get("cwd"))
-        if any(params.get(k) for k in ("additionalDirectories", "mcpServers", "systemPrompt", "configOptions")):
+        if self.version == 1 and params.get("mcpServers"):
+            print("akern-acp: supplied MCP servers are unsupported and ignored", file=sys.stderr)
+        elif params.get("mcpServers"):
+            raise ValueError("unsupported MCP servers")
+        if any(params.get(k) for k in ("additionalDirectories", "systemPrompt", "configOptions")):
             raise ValueError("unsupported session options")
         cursor = params.get("replayFrom")
         if cursor is not None and (new or cursor != {"type": "start"}):
@@ -213,7 +264,8 @@ class Server:
             raise Failure(-32002, "Unknown session for this directory")
         current = self.sessions.get(sid)
         if not current or cursor:
-            view = Conversation(self, sid, cwd)
+            adapter = ConversationV1 if self.version == 1 else Conversation
+            view = adapter(self, sid, cwd)
             for event in view.core.history():
                 if cursor:
                     view.emit(event)
@@ -225,27 +277,37 @@ class Server:
                 view.finish()
                 self.sessions[sid] = view
                 view.task = asyncio.create_task(view.drive())
-            if cursor:
+            if cursor and self.version == 2:
                 view.update("replay_complete")
         return dict(sessionId=sid) if new else {}
 
     async def dispatch(self, method, params, request):
         if method == "initialize":
             version = params.get("protocolVersion")
+            if self.version is not None:
+                raise Failure(-32600, "Already initialized")
+            if type(version) is not int or not 0 <= version <= 65535:
+                raise ValueError("expected an integer protocolVersion")
+            if version < 1:
+                raise Failure(-32022, "Supported ACP versions are 1 and 2")
+            agent = dict(name="akern", version="0.1.0")
+            if version == 1:
+                self.version = 1
+                return dict(protocolVersion=1, agentInfo=agent, authMethods=[],
+                            agentCapabilities=dict(loadSession=True, sessionCapabilities=dict(list={})))
             info = params.get("info")
-            if (type(version) is not int or not 0 <= version <= 65535
-                    or not isinstance(info, dict)
-                    or not all(isinstance(info.get(k), str) for k in ("name", "version"))):
-                raise ValueError("expected protocolVersion and info")
-            if version < 2:
-                raise Failure(-32022, "akern-acp requires ACP v2")
-            self.initialized = True
-            return dict(protocolVersion=2, info=dict(name="akern", version="0.1.0"),
-                        capabilities=dict(session={}))
-        if not self.initialized:
+            if not isinstance(info, dict) or not all(
+                isinstance(info.get(k), str) for k in ("name", "version")
+            ):
+                raise ValueError("ACP v2 requires info.name and info.version")
+            self.version = 2
+            return dict(protocolVersion=2, info=agent, capabilities=dict(session={}))
+        if self.version is None:
             raise Failure(-32002, "Initialize first")
         if method == "session/list":
             return self.listing(params)
+        if self.version == 1 and method == "session/load":
+            return self.open(dict(params, replayFrom={"type": "start"}), False)
         if method in ("session/new", "session/resume"):
             return self.open(params, method == "session/new")
         if method not in ("session/prompt", "session/cancel", "session/close"):
@@ -265,7 +327,7 @@ class Server:
             current.core.submit(dict(type="abort"))
             return {}
         current.prompt(request, params)
-        return None  # Acknowledge on insertion, never on queueing.
+        return None  # The negotiated version decides when to reply.
 
     async def handle(self, line):
         try:

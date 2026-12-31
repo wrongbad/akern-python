@@ -47,7 +47,7 @@ Ctrl+D on an empty draft waits for completion. Ctrl+Q exits immediately.
 The visible transcript keeps the last 200,000 characters of this run.
 Earlier prompts are available through history. The full log remains on disk.
 
-For an ACP v2 preview client, set the stdio agent command to `akern-acp`.
+For an ACP v1 or v2 preview client, set the stdio agent command to `akern-acp`.
 It uses the same environment and executes commands in the requested working
 directory **without asking for approval**. Only connect a trusted client.
 Read the [event and ACP interface](FRONTENDS.md) for details.

@@ -57,12 +57,18 @@ event interface. Public events can still contain sensitive tool output.
 
 ## Agent Client Protocol
 
-`akern-acp` uses newline-delimited JSON-RPC on stdio. It targets the
-[ACP v2 preview](https://agentclientprotocol.com/protocol/v2/overview).
-It supports initialize, session/new, session/list, session/resume,
+`akern-acp` uses newline-delimited JSON-RPC on stdio. The client selects the version at initialization. With the
+[ACP v2 preview](https://agentclientprotocol.com/protocol/v2/overview), it supports initialize, session/new, session/list, session/resume,
 session/prompt, session/cancel, session/update and session/close.
 It accepts text and resource links (rendered as text without fetching).
-No v1 fallback, MCP, authentication UI, or permission dialogs are provided.
+ACP v1 clients such as Zed can send protocolVersion 1 with optional clientInfo.
+They receive the final stopReason when foreground work finishes. Use session/load
+for history on v1. On v2, send protocolVersion 2 and info. Prompt insertion
+is acknowledged immediately and state updates report completion separately.
+The server never downgrades a v2 request to v1. To check the negotiated version
+in Zed, open `dev: open acp logs` and look for the initialize exchange.
+
+No MCP, authentication UI, or permission dialogs are provided.
 Configure the model and provider credentials before starting.
 
 Each ACP session has its own directory under
