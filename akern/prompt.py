@@ -40,8 +40,8 @@ def notes(here: Path, top: Path) -> Iterator[str]:
             yield f"\n# {file}\n\n{text}\n"
 
 
-def system_prompt(context: Path) -> str:
-    here = Path.cwd()
+def system_prompt(context: Path, here: Path | None = None) -> str:
+    here = here or Path.cwd()
     repo = next((d for d in [here, *here.parents] if (d / ".git").exists()), None)
     return PROMPT.format(
         readme=Path(__file__).resolve().parents[1] / "README.md",

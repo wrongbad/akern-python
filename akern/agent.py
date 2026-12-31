@@ -39,7 +39,8 @@ def dump(value) -> bytes:
 
 
 class Session:
-    def __init__(self, log):
+    def __init__(self, log, cwd=None):
+        self.cwd = cwd or Path.cwd()
         self.log = log
         self.events = asyncio.Queue()
         self.path = Path(log.name)
@@ -53,6 +54,10 @@ class Session:
                 self.history.append(event)
                 if event.get("type") == "hello" and event.get("prompt_cache_key"):
                     self.cache_key = event["prompt_cache_key"]
+
+    def append(self, event):
+        self.log.write(dump(event) + b"\n")
+        return event
 
     def say(self, type, **fields):
         self.events.put_nowait({"type": type, **fields})
@@ -147,7 +152,7 @@ class Call:
         self.id = use["call_id"]
         try:
             args = json.loads(use["arguments"])
-        except ValueError, TypeError:
+        except (ValueError, TypeError):
             args = {}
         self.use = {"name": use["name"], "input": args if isinstance(args, dict) else {}}
         name = re.sub(r"[^A-Za-z0-9_-]", "_", self.id)  # an id comes from a model
@@ -186,6 +191,7 @@ class Call:
                 stdout=out,
                 stderr=out,
                 start_new_session=True,
+                cwd=self.session.cwd,
             )
         self.say("tool_start")
 
@@ -249,7 +255,7 @@ class Context:
     def __init__(self, session):
         self.session = session
         self.file = session.dir / "context.jsonl"
-        self.system = system_prompt(self.file)
+        self.system = system_prompt(self.file, session.cwd)
         self.good = session.dir / "context.jsonl.ok"
         self.failed = session.dir / "context.jsonl.failed"
         self.pending = []
@@ -365,7 +371,7 @@ async def run(session, workers):
     model_task = None
     calls = {}  # This turn's calls in order, each awaiting one answer.
     jobs = set()  # Already answered with a background notice.
-    messages, news = [], []
+    messages, news, submissions = [], [], []
     turn = 0
     aborted = failed = eof = False
 
@@ -374,8 +380,7 @@ async def run(session, workers):
         source = event.get("call")
         if isinstance(source, Call):
             event["call"] = source.id  # Only the ID belongs in the transcript.
-        session.log.write(dump(event) + b"\n")
-        yield event
+        yield session.append(event)
 
         match event:
             case {"type": "exit"}:
@@ -384,11 +389,16 @@ async def run(session, workers):
                 eof = True
             case {"type": "send", "content": content}:
                 messages.extend(blocks(content))
+                if "id" in event:
+                    submissions.append(event["id"])
                 if event.get("when") == "now" and model_task:
                     model_task.cancel()
             case {"type": "abort"}:
                 aborted = turn > 0
                 messages.clear()
+                for ident in submissions:
+                    yield session.append(dict(type="rejected", id=ident, reason="aborted"))
+                submissions.clear()
                 if model_task:
                     model_task.cancel()
                 if event.get("jobs"):
@@ -444,6 +454,9 @@ async def run(session, workers):
                 session.say("run_start")
             turn += 1
             context.user(results, messages + news)
+            for ident in submissions:
+                yield session.append(dict(type="accepted", id=ident))
+            submissions.clear()
             messages.clear()
             news.clear()
             session.say("turn_start", turn=turn)

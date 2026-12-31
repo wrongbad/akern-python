@@ -1,0 +1,192 @@
+"""Offline tests. No API key, network, or real provider needed."""
+import asyncio
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from akern import acp, responses
+from akern.interface import Agent, validate
+
+
+def done(stop="end_turn"):
+    return [], dict(stop=stop, usage={}, limit=None)
+
+
+async def fake(request, say):
+    say("text_delta", text="hello\nworld")
+    return done()
+
+
+class Frontends(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.out = []
+        self.server = acp.Server(self.root / "state", self.out.append)
+        self.provider = patch.object(responses, "respond", fake)
+        self.provider.start()
+        self.addCleanup(self.provider.stop)
+
+    async def asyncTearDown(self):
+        for session in self.server.sessions.values():
+            await session.close()
+
+    async def until(self, check):
+        async with asyncio.timeout(4):
+            while not check():
+                await asyncio.sleep(.005)
+
+    def test_no_internal_events_as_input(self):
+        for bad in [None, [], {"type": "turn_end"}, {"type": "send", "content": [{}]},
+                    {"type": "abort", "jobs": "no"}]:
+            with self.assertRaises(ValueError):
+                validate(bad)
+
+    def cli(self, data, *args):
+        program = """
+from akern import responses
+async def respond(request, say):
+    say("text_delta", text=request["input"][0]["content"][0]["text"])
+    return [], {"stop":"end_turn","usage":{}}
+responses.respond = respond
+from akern.__main__ import main
+raise SystemExit(main())
+"""
+        return subprocess.run([sys.executable, "-c", program, *args, str(self.root / "main")],
+                              input=data, capture_output=True, text=True, timeout=6)
+
+    def test_plain_braces_are_literal(self):
+        result = self.cli('{"example":1}\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, '{"example":1}\n')
+        self.assertIn("session", result.stderr)
+
+    def test_legacy_send(self):
+        result = self.cli('{"type":"send","content":"hello"}\n')
+        self.assertEqual(result.stdout, "hello\n")
+
+    def test_jsonl(self):
+        result = self.cli(json.dumps(dict(type="send", content="a\nb", id="a")), "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        events = list(map(json.loads, result.stdout.splitlines()))
+        self.assertEqual(events[0]["version"], 1)
+        self.assertNotIn("prompt_cache_key", events[0])
+        self.assertIn(dict(type="accepted", id="a"), events)
+        self.assertIn(dict(type="text_delta", text="a\nb"), events)
+        self.assertEqual(events[-1]["type"], "exit")
+        self.assertFalse({"message", "system"} & {e["type"] for e in events})
+
+    def test_malformed_json_is_recoverable(self):
+        result = self.cli('oops\n{"type":"send","content":"valid"}\n', "--json")
+        self.assertEqual(result.returncode, 1)
+        kinds = [json.loads(s)["type"] for s in result.stdout.splitlines()]
+        self.assertIn("error", kinds)
+        self.assertIn("accepted", kinds)
+
+    async def rpc(self, method, ident=1, **params):
+        obj = dict(jsonrpc="2.0", method=method, params=params)
+        if ident is not None:
+            obj["id"] = ident
+        await self.server.handle(json.dumps(obj))
+
+    async def session(self):
+        await self.rpc("initialize", protocolVersion=2, info=dict(name="test", version="1"))
+        self.assertEqual(self.out[-1]["result"]["protocolVersion"], 2)
+        await self.rpc("session/new", cwd=str(self.root))
+        return self.out[-1]["result"]["sessionId"]
+
+    def updates(self):
+        return [r["params"]["update"] for r in self.out if "params" in r]
+
+    async def test_acp_idempotency_and_replay(self):
+        sid = await self.session()
+        params = dict(sessionId=sid, prompt=[acp.text("first")], idempotencyKey="test")
+        await self.rpc("session/prompt", 2, **params)
+        await self.rpc("session/prompt", 3, **params)
+        await self.until(lambda: any(u.get("state") == "idle" for u in self.updates()))
+        messages = [u for u in self.updates() if u["sessionUpdate"] == "user_message"]
+        self.assertEqual(len(messages), 1)
+        result = dict(messageId=messages[0]["messageId"])
+        for ident in (2, 3):
+            self.assertIn(dict(jsonrpc="2.0", id=ident, result=result), self.out)
+        await self.rpc("session/close", sessionId=sid)
+        self.server = acp.Server(self.server.root, self.out.append)
+        await self.rpc("initialize", protocolVersion=2, info=dict(name="test", version="1"))
+        await self.rpc("session/list")
+        self.assertEqual(self.out[-1]["result"]["sessions"][0]["sessionId"], sid)
+        await self.rpc("session/resume", sessionId=sid, cwd=str(self.root), replayFrom={"type":"start"})
+        self.assertEqual(self.out[-2]["params"]["update"]["sessionUpdate"], "replay_complete")
+        await self.rpc("session/prompt", 4, **params)
+        self.assertEqual(self.out[-1]["result"], result)
+
+    async def test_queued_prompt_cancel(self):
+        async def slow(request, say):
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                return done("aborted")
+
+        with patch.object(responses, "respond", slow):
+            sid = await self.session()
+            await self.rpc("session/prompt", 2, sessionId=sid, prompt=[acp.text("one")])
+            await self.until(lambda: any(o.get("id") == 2 for o in self.out))
+            await self.rpc("session/prompt", 3, sessionId=sid, prompt=[acp.text("two")])
+            await self.rpc("session/cancel", None, sessionId=sid)
+            await self.until(lambda: any(u.get("stopReason") == "cancelled" for u in self.updates()))
+            self.assertEqual(next(o["error"]["code"] for o in self.out if o.get("id") == 3), -32800)
+
+    async def test_background_work_and_cwd(self):
+        async def shell(request, say):
+            if len(request["input"]) == 1:
+                call = dict(type="function_call", name="shell", call_id="c1",
+                            arguments=json.dumps(dict(command="sleep .1; pwd", wait=0)))
+                return [call], done("tool_use")[1]
+            return done()
+
+        with patch.object(responses, "respond", shell):
+            sid = await self.session()
+            await self.rpc("session/prompt", 2, sessionId=sid, prompt=[acp.text("pwd")])
+            await self.until(lambda: any(u.get("status") == "completed" for u in self.updates()))
+            self.assertTrue(any(u.get("state") == "idle" and u["background"] for u in self.updates()))
+            self.assertIn(str(self.root), next(u["content"][0]["content"]["text"]
+                          for u in self.updates() if u.get("status") == "completed"))
+
+    async def test_invalid_acp_requests(self):
+        await self.rpc("initialize", protocolVersion=1, info=dict(name="test", version="1"))
+        self.assertEqual(self.out[-1]["error"]["code"], -32022)
+        sid = await self.session()
+        await self.rpc("session/new", cwd=".")
+        self.assertEqual(self.out[-1]["error"]["code"], -32602)
+        await self.rpc("session/prompt", sessionId=sid, idempotencyKey="", prompt=[acp.text("hi")])
+        self.assertEqual(self.out[-1]["error"]["code"], -32602)
+
+    @unittest.skipUnless(importlib.util.find_spec("prompt_toolkit"), "install the tui extra")
+    async def test_tui_edit_while_output_arrives(self):
+        from prompt_toolkit.application import create_app_session
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        from akern.tui import Terminal
+
+        core = Agent(self.root / "ui")
+        with create_pipe_input() as keys, create_app_session(input=keys, output=DummyOutput()):
+            term = Terminal(core)
+            task = asyncio.create_task(term.run())
+            await self.until(lambda: term.app.is_running)
+            keys.send_text("test界abc\x1b[D")
+            await self.until(lambda: term.editor.buffer.cursor_position == 7)
+            term.emit(dict(type="text_delta", text="out\n" * 200))
+            term.emit(dict(type="error", message="\x1b[2J"))
+            self.assertNotIn("\x1b", term.log.text)
+            self.assertEqual(term.editor.text, "test界abc")
+            self.assertEqual(term.editor.buffer.cursor_position, 7)
+            keys.send_text("\x7fZ\r")
+            await self.until(lambda: not term.editor.text)
+            keys.send_text("\x04")
+            self.assertEqual(await asyncio.wait_for(task, 3), 0)
+        self.assertEqual([e["content"] for e in core.history() if e["type"] == "send"], ["test界aZc"])

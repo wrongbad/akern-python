@@ -6,8 +6,13 @@ readme = "README.md"
 requires-python = ">=3.14"
 dependencies = ["tomli-w>=1.2", "aiohttp>=3.11", "httpx>=0.28", "anthropic>=2.25"]
 
+[project.optional-dependencies]
+tui = ["prompt-toolkit>=3.0.52,<4"]
+
 [project.scripts]
 akern = "akern.__main__:main"
+akern-tui = "akern.tui:main"
+akern-acp = "akern.acp:main"
 akern-proxy = "akern_proxy.__main__:main"
 
 [dependency-groups]
@@ -22,7 +27,7 @@ module-root = ""
 module-name = ["akern", "akern_proxy"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests", "proxy_tests"]
+testpaths = ["tests", "proxy_tests", "frontend_tests"]
 addopts = "-n auto"
 
 [tool.ruff]
