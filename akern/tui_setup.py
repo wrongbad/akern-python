@@ -308,7 +308,10 @@ async def remote_login(name):
                 return True
             problem = info["message"]
         except NoSignin:
-            problem = "This endpoint can't sign you in from here. If it is akern-proxy, update it."
+            problem = ("The model proxy that is running can't sign you in from here. If it is akern-proxy, "
+                       "it is older than this akern:\n"
+                       "  with nuthouse   rebuild the akern-proxy:dev image, then run nuthouse proxy restart\n"
+                       "  otherwise       update akern-proxy and restart it")
         except Denied as exc:
             problem = (f"{exc}\n  nuthouse proxy login {name}    with nuthouse, on the host\n"
                        f"  akern-proxy login {name}       otherwise")

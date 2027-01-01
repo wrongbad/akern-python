@@ -70,7 +70,9 @@ async def signin(method, id="", **body):
         data = reply.json()
         why = data["error"]["message"] if reply.is_error else None
     except ValueError, TypeError, KeyError:
-        raise NoSignin from None
+        if reply.status_code in (404, 405):
+            raise NoSignin from None
+        why = f"The proxy gave an unexpected answer (HTTP {reply.status_code})."
     if why is not None:
         raise (Denied if reply.status_code == 409 else ValueError)(why)
     return data
