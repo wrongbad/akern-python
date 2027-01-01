@@ -75,6 +75,17 @@ It uses the same environment and executes commands in the requested working
 directory **without asking for approval**. Only connect a trusted client.
 Read the [event and ACP interface](FRONTENDS.md) for details.
 
+## Build container images
+
+    docker build -t akern:dev .
+    docker build -t akern-proxy:dev --target proxy .
+
+`akern:dev` holds akern and its own Python in `/opt/agent`, which also runs when copied
+into another glibc image. `akern-proxy:dev` is the model proxy with the Claude CLI. Add
+`--build-arg CLAUDE_VERSION=X` to choose its version.
+[nuthouse](https://github.com/wrongbad/nuthouse) runs the two together, with no internet
+access for akern.
+
 ## Switch models in Bash
 
 Run `akern-proxy status` to see your connections. `chatgpt/` uses your
