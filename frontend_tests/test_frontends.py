@@ -2,6 +2,7 @@
 import asyncio
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -48,7 +49,7 @@ class Frontends(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 validate(bad)
 
-    def cli(self, data, *args):
+    def cli(self, data, *args, model="test/model"):
         program = """
 from akern import responses
 async def respond(request, say):
@@ -59,7 +60,12 @@ from akern.__main__ import main
 raise SystemExit(main())
 """
         return subprocess.run([sys.executable, "-c", program, *args, str(self.root / "main")],
-                              input=data, capture_output=True, text=True, timeout=6)
+                              input=data, capture_output=True, text=True, timeout=6,
+                              env={**os.environ, "AKERN_MODEL": model})
+
+    def test_plain_shows_model(self):
+        self.assertIn("\nmodel test/model\n", self.cli("hi\n").stderr)
+        self.assertIn("\nmodel not set (AKERN_MODEL)\n", self.cli("hi\n", model="").stderr)
 
     def test_plain_braces_are_literal(self):
         result = self.cli('{"example":1}\n')

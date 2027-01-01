@@ -27,8 +27,8 @@ To use LiteLLM or another Responses API directly, skip proxy login and run
 ## Choose a frontend
 
 Use `akern` for scripts and subagents. One nonempty input line sends one prompt.
-Assistant text goes to stdout. The session path, tool starts, retries and errors
-go to stderr. For compatibility, lines beginning with a JSON object of type
+Assistant text goes to stdout. The session path, model, tool starts, retries
+and errors go to stderr. For compatibility, lines beginning with a JSON object of type
 `send`, `abort` or `exit` are commands. Use the structured mode to send arbitrary
 multiline text as a single prompt.
 

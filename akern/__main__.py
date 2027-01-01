@@ -25,6 +25,7 @@ class Plain:
             self.partial = False
         elif event["type"] == "hello":
             print("session", event["session"], file=sys.stderr)
+            print("model", event["model"] or "not set (AKERN_MODEL)", file=sys.stderr)
         elif event["type"] in ("error", "retry"):
             print(event["type"], event["message"], file=sys.stderr)
         elif event["type"] == "tool_start":
