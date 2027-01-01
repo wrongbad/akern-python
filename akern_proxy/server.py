@@ -5,7 +5,7 @@ from contextlib import aclosing
 
 from aiohttp import web
 
-from . import stream
+from . import models, stream
 
 
 async def responses(request):
@@ -42,9 +42,19 @@ async def responses(request):
     return reply
 
 
+async def catalog(request):
+    if "Origin" in request.headers:
+        raise web.HTTPForbidden(text="Send no Origin header")
+    try:
+        return web.json_response(await models.catalog())
+    except (ValueError, OSError) as e:
+        return web.json_response({"error": {"message": str(e)}}, status=500)
+
+
 def app():
     server = web.Application(client_max_size=64 << 20)
     server.router.add_post("/v1/responses", responses)
+    server.router.add_get("/v1/models", catalog)
     return server
 
 

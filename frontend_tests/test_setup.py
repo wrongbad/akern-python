@@ -41,15 +41,31 @@ class Setup(unittest.IsolatedAsyncioTestCase):
         setup.remember("chatgpt/a")
         os.environ["AKERN_BASE_URL"] = "http://localhost:8377/v1"
         self.assertFalse(setup.default_model())
-        with patch.object(setup, "login") as login, patch.object(setup, "note"), \
-                patch.object(setup, "choose", return_value="provider/some-model"):
-            self.assertEqual(await setup.setup(), "provider/some-model")
+        states = {"chatgpt": "ready", "claude": "not signed in"}
+        listed = ["chatgpt/new", "chatgpt/old"]
+        with patch.object(setup, "login") as login, patch.object(setup, "note") as note, \
+                patch("akern.http.models", return_value=(listed, states)), \
+                patch.object(setup, "choose", side_effect=["claude", setup.OTHER, "chatgpt", "new"]) as menu:
+            self.assertEqual(await setup.setup(), "chatgpt/new")
             login.assert_not_called()
+            self.assertIn("nuthouse proxy login claude", note.call_args_list[1].args[0])
+            self.assertEqual(menu.call_args.args[1], ["new", "old"])
+
+    async def test_external_endpoint_without_connections_or_list(self):
+        os.environ["AKERN_BASE_URL"] = "http://localhost:4000/v1"
+        with patch.object(setup, "note"), patch("akern.http.models", return_value=(["a/b", "c"], {})), \
+                patch.object(setup, "choose", return_value="a/b") as menu:
+            self.assertEqual(await setup.remote(""), "a/b")
+            self.assertEqual(menu.call_args.args[1], ["a/b", "c"])
+        with patch.object(setup, "note"), patch("akern.http.models", return_value=([], {})), \
+                patch.object(setup, "choose", side_effect=[setup.AGAIN, setup.TYPE, "typed"]) as menu:
+            self.assertEqual(await setup.remote(""), "typed")
+            self.assertEqual(menu.call_args_list[0].args[1], [setup.AGAIN, setup.TYPE])
 
     async def test_manual_model_on_catalog_failure(self):
         with patch.object(setup, "catalog", side_effect=OSError("unavailable")), \
                 patch.object(setup, "connected", return_value=True), patch.object(setup, "note"), \
-                patch.object(setup, "choose", side_effect=["openrouter", "vendor/model"]):
+                patch.object(setup, "choose", side_effect=["openrouter", setup.TYPE, "vendor/model"]):
             self.assertEqual(await setup.setup(), "openrouter/vendor/model")
 
     async def test_retry_preserves_one_user_input(self):
@@ -106,6 +122,10 @@ class Setup(unittest.IsolatedAsyncioTestCase):
             task = asyncio.create_task(setup.choose("Model", ["one", "vendor/Two", "vendor/three"]))
             keys.send_text("ven two\r")
             self.assertEqual(await asyncio.wait_for(task, 2), "vendor/Two")
+            for typed, result in [("\x1b[B\r", "c"), ("zz\r", "zz"), ("a\r", "a")]:
+                task = asyncio.create_task(setup.choose("Model", ["a", "b", "c"], manual=True, current="b"))
+                keys.send_text(typed)
+                self.assertEqual(await asyncio.wait_for(task, 2), result)
 
     @unittest.skipUnless(importlib.util.find_spec("prompt_toolkit"), "tui extra")
     async def test_login_repair_in_live_editor(self):

@@ -7,7 +7,9 @@ from pathlib import Path
 import re
 import sys
 import tempfile
-import time
+
+ROWS = 10  # of a list, on screen at once
+AGAIN, OTHER, TYPE = "Try again", "Choose another provider", "Type a model ID"
 
 
 def clean(value):
@@ -55,24 +57,25 @@ def matches(options, query):
     return found
 
 
-async def choose(label, options, *, manual=False):
-    """Search locally, keeping only a few suggestions on screen."""
+async def choose(label, options, *, manual=False, current=None, hints=None):
+    """Pick with the arrows. Typing filters the list, a few rows of which are on screen.
+
+    With manual, text that matches nothing can be used as it is.
+    """
     from prompt_toolkit import Application
     from prompt_toolkit.key_binding import KeyBindings
     from prompt_toolkit.layout import HSplit, Layout, Window
     from prompt_toolkit.layout.controls import FormattedTextControl
     from prompt_toolkit.widgets import TextArea
 
+    hints = hints or {}
     field = TextArea(prompt=f"{label}  › ", multiline=False, height=1, style="bold")
     keys = KeyBindings()
-    index = 0
+    index = options.index(current) if current in options else 0
 
     def rows():
         query = field.text.strip()
-        items = matches(options, query)
-        if manual and query and query not in items:
-            items.append(query)
-        return items
+        return matches(options, query) or ([query] if manual and query else [])
 
     def reset(_):
         nonlocal index
@@ -82,15 +85,22 @@ async def choose(label, options, *, manual=False):
 
     def menu():
         items = rows()
-        start = max(0, index - 4)
+        start = max(0, min(index - ROWS // 2, len(items) - ROWS))
         fragments = []
-        for i, name in enumerate(items[start:start + 6], start):
+        for i, name in enumerate(items[start:start + ROWS], start):
             active = i == index
+            text = clean(name) if name in options else f"Use “{clean(name)}” as typed"
             fragments.append(("bold ansicyan" if active else "",
-                              ("  › " if active else "    ") + clean(name) + "\n"))
-        help_text = "  ↑↓ select · Enter confirm · Ctrl+C cancel"
-        if manual:
-            help_text += " · Alt+Enter use typed ID"
+                              ("  › " if active else "    ") + text))
+            fragments.append(("ansibrightblack", f"  {hints[name]}\n" if name in hints else "\n"))
+        if not items and options:
+            fragments.append(("ansiyellow", "    No matches\n"))
+        help_text = "↑↓ select · type to filter" if options else "type a model ID"
+        help_text = f"  {help_text} · Enter confirm · Ctrl+C cancel"
+        if manual and options:
+            help_text += " · Alt+Enter use typed text"
+        if len(items) > ROWS:
+            help_text = f"  {index + 1}/{len(items)}{help_text}"
         fragments.append(("ansibrightblack", help_text))
         return fragments
 
@@ -99,6 +109,13 @@ async def choose(label, options, *, manual=False):
     def move(event):
         nonlocal index
         index = (index + (1 if event.key_sequence[0].key == "down" else -1)) % max(1, len(rows()))
+
+    @keys.add("pageup")
+    @keys.add("pagedown")
+    def page(event):
+        nonlocal index
+        step = ROWS if event.key_sequence[0].key == "pagedown" else -ROWS
+        index = max(0, min(index + step, len(rows()) - 1))
 
     @keys.add("enter")
     def select(event):
@@ -152,77 +169,108 @@ async def connected(name):
 
 
 async def catalog(name):
-    """Use the selected connection only. Discovery is best effort."""
-    import httpx
-    from akern_proxy import config
+    from akern_proxy import models
 
-    entry = config.connection(name)
-    if name == "claude":
-        return ["opus", "sonnet", "haiku"]
-    headers = {}
-    params = {}
-    url = entry["base_url"].rstrip("/")
-    if auth := entry.get("oauth"):
-        if auth.get("expires_at", float("inf")) <= time.time() + 60:
-            from akern_proxy import oauth
-            auth = await asyncio.to_thread(oauth.refresh, name, auth)
-        headers = {"Authorization": "Bearer " + auth["access_token"],
-                   "ChatGPT-Account-Id": auth["account_id"], "originator": "akern_proxy"}
-        params["client_version"] = "0.1.0"
-    elif entry["protocol"] == "anthropic":
-        url += "/v1"
-        headers = {"x-api-key": entry["api_key"], "anthropic-version": "2023-06-01"}
-    elif key := entry.get("api_key"):
-        headers["Authorization"] = "Bearer " + key
-    async with httpx.AsyncClient(timeout=6) as client:
-        response = await client.get(url + "/models", headers=headers, params=params)
-        response.raise_for_status()
-        data = response.json()
-    rows = data.get("models", data.get("data", []))
-    return list(dict.fromkeys(
-        model for row in rows if isinstance(row, dict)
-        and row.get("visibility") not in ("hide", "hidden")
-        and isinstance(model := row.get("slug") or row.get("id"), str)
-        and model.isprintable() and len(model) <= 240
-    ))
+    return await models.available(name)
+
+
+async def pick_model(label, options, problem, *, current=None, other=True, typed=True):
+    """Return a model, None to cancel, or what to do instead: AGAIN or OTHER."""
+    if options:
+        return await choose(label, options, manual=True, current=current)
+    note(problem, "ansiyellow")
+    actions = [AGAIN, *([OTHER] if other else []), *([TYPE] if typed else [])]
+    action = await choose("No models yet", actions)
+    return await choose(label, [], manual=True) if action == TYPE else action
+
+
+async def remote(current):
+    """Choose from what the endpoint lists. Its logins are out of reach from here."""
+    import httpx
+    from .http import models
+
+    provider, _, model = current.partition("/")
+    name = None
+    while True:
+        note("Looking up models …", "ansibrightblack")
+        problem, listed, states = "The endpoint lists no models.", [], {}
+        try:
+            listed, states = await models()
+        except httpx.HTTPStatusError as exc:
+            problem = f"The endpoint doesn't list its models (HTTP {exc.response.status_code})."
+            if exc.response.status_code in (404, 405):
+                problem += " If it is akern-proxy, update it."
+        except httpx.TransportError as exc:
+            problem = f"Could not reach the endpoint: {exc or type(exc).__name__}"
+        except (ValueError, KeyError, TypeError, AttributeError):
+            problem = "The endpoint's model list could not be read."
+        if not states:
+            picked = await pick_model("Model", listed, problem, current=current, other=False)
+        else:
+            hints = {name: state for name, state in states.items() if state != "ready"}
+            if name not in states:
+                name = await choose("Provider", list(states), current=provider, hints=hints)
+            if not name:
+                return
+            if signed_out := states[name] == "not signed in":
+                problem = (f"{name} is not signed in. Sign in where the proxy runs, then try again:\n"
+                           f"  nuthouse proxy login {name}    with nuthouse, on the host\n"
+                           f"  akern-proxy login {name}       otherwise")
+            else:
+                problem = f"{name} gave no model list."
+            options = [s.removeprefix(name + "/") for s in listed if s.startswith(name + "/")]
+            picked = await pick_model(f"{name} model", options, problem,
+                                      current=model if name == provider else None,
+                                      typed=not signed_out)
+            if picked == OTHER:
+                name = None
+            if picked and picked not in (AGAIN, OTHER):
+                picked = f"{name}/{picked.removeprefix(name + '/')}"
+        if picked not in (AGAIN, OTHER):
+            return picked
 
 
 async def configure(current="", *, force_login=False, pick=False):
     if os.environ.get("AKERN_BASE_URL"):
-        if not pick and current:
-            return current
-        note("Remote Responses endpoint · enter the model ID your endpoint accepts.")
-        return await choose("Model", [current] if current else [], manual=True)
+        return current if current and not pick else await remote(current)
 
-    from akern_proxy import config
+    from akern_proxy import config, models
 
     name, _, model = current.partition("/")
-    if not name or pick:
-        names = list(dict.fromkeys([*config.read(), *config.BUILTINS]))
-        if name in names:
-            names.remove(name)
-            names.insert(0, name)
-        name = await choose("Connection", names, manual=True)
-        if not name:
-            return
-        model = ""
-    config.check_name(name)
-    if force_login or not await connected(name):
-        if not force_login and not await choose(f"{name} needs a login", ["Sign in"]):
-            return
-        if not await login(name):
-            raise ValueError("Sign-in did not finish.")
-    if not model:
-        note(f"Looking up models for {name} …", "ansibrightblack")
-        try:
-            options = await catalog(name)
-        except Exception:
-            note("Model list unavailable. Enter a model ID directly.", "ansiyellow")
-            options = []
-        model = await choose(f"{name} model", options, manual=True)
-        if not model:
-            return
-    return f"{name}/{model}"
+    previous = current.partition("/")
+    while True:
+        if not name or pick:
+            states = await models.connections()
+            hints = {key: state for key, state in states.items() if state != models.READY}
+            name = await choose("Provider", list(states), manual=True, current=previous[0], hints=hints)
+            if not name:
+                return
+            model = ""
+        config.check_name(name)
+        if force_login or not await connected(name):
+            if not force_login and not await choose(f"{name} needs a login", ["Sign in"]):
+                return
+            if not await login(name):
+                raise ValueError("Sign-in did not finish.")
+            force_login = False
+        while not model:
+            note(f"Looking up models for {name} …", "ansibrightblack")
+            problem, options = f"{name} lists no models.", []
+            try:
+                options = await catalog(name)
+            except Exception:
+                problem = f"Could not get the model list from {name}."
+            picked = await pick_model(f"{name} model", options, problem,
+                                      current=previous[2] if name == previous[0] else None)
+            if picked is None:
+                return
+            if picked == OTHER:
+                break
+            if picked != AGAIN:
+                model = picked
+        if model:
+            return f"{name}/{model}"
+        pick = True
 
 
 async def setup(current="", **options):
@@ -241,8 +289,8 @@ async def setup(current="", **options):
             return model
         except (ValueError, OSError, KeyError) as exc:
             note(str(exc), "ansiyellow")
-            action = await choose("Connection", ["Try again", "Choose another provider"])
+            action = await choose("Connection", [AGAIN, OTHER])
             if not action:
                 return
-            if action != "Try again":
+            if action != AGAIN:
                 current, options = "", {}

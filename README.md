@@ -41,10 +41,10 @@ For interactive editing, install the optional frontend from this checkout.
     akern-tui review
 
 The interactive frontend uses normal terminal scrollback. On first use it
-guides you through choosing a connection, signing in and searching available
-models. Type words to filter, use the arrows and Enter to pick, or Alt+Enter
-to use the exact ID you typed. Discovery depends on the provider. Manual entry
-also works when a provider has no catalog.
+guides you through choosing a provider, signing in and choosing one of its
+models. Use the arrows and Enter to pick, and type words to filter a long list.
+The lists come from the providers, or from `/models` at AKERN_BASE_URL. If there
+is no list, you can try again, choose another provider or type a model ID.
 
 - Commands leave one compact line with exit status and output line count.
   Ctrl+O or `/details` opens recent activity. Select a heading with ↑↓,

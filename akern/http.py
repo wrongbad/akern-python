@@ -35,3 +35,15 @@ async def stream(request):
                     yield json.loads(payload)
     except httpx.TransportError as e:
         yield {"type": "error", "message": str(e) or type(e).__name__, "status": 503}
+
+
+async def models():
+    """The endpoint's model IDs, and the state of each connection if it is akern-proxy."""
+    base = os.environ["AKERN_BASE_URL"].rstrip("/")
+    key = os.environ.get("AKERN_API_KEY")
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    async with httpx.AsyncClient(timeout=httpx.Timeout(45, connect=6)) as client:
+        reply = (await client.get(f"{base}/models", headers=headers)).raise_for_status().json()
+    names = [row["id"] for row in reply["data"]]
+    names = [name for name in names if name.isprintable() and len(name) <= 512]
+    return names, {c["name"]: c["status"] for c in reply.get("connections") or []}

@@ -69,6 +69,10 @@ curl -N http://127.0.0.1:8377/v1/responses -H 'Content-Type: application/json' \
   -d '{"model":"claude/opus","input":"Hello","store":false,"stream":true}'
 ```
 
+`GET /v1/models` asks every signed-in connection for its models and lists them as
+`connection/model`, the names that `/v1/responses` takes. A `connections` field
+gives the status of each connection, including those not signed in.
+
 The [Python API](__init__.py) yields the same events as the SSE
 stream. The HTTP server also accepts non-streaming requests.
 
