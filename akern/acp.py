@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import sys
 from pathlib import Path
 from uuid import UUID, uuid4, uuid5
@@ -63,7 +64,7 @@ class Conversation:
         self.inserted = set()
         self.inputs = {}
         self.jobs = set()
-        self.tools = set()
+        self.tools = {}
         self.running = False
         self.reason = None
         self.error = None
@@ -115,6 +116,17 @@ class Conversation:
                 args["error"] = dict(code=-32603, message=self.error)
         self.update("state_update", **args)
 
+    def running_tool(self, call):
+        args = self.tools[call]
+        self.update("tool_call_update", toolCallId=call, name="shell", kind="execute",
+                    status="in_progress", title=args["command"], rawInput=args)
+
+    def synchronize(self):
+        """Every v2 resume ends with the current state, after the jobs it lists."""
+        for call in sorted(self.jobs):
+            self.running_tool(call)
+        self.state()
+
     def prompt(self, request, params):
         key = params.get("idempotencyKey")
         if key is not None and (not isinstance(key, str) or not 1 <= len(key) <= 255):
@@ -157,14 +169,13 @@ class Conversation:
                     self.message = f"agent-{self.index}"
                 self.update("agent_message_chunk", messageId=self.message, content=text(value))
             case {"type": "tool_start", "call": call, "input": args}:
-                self.tools.add(call)
-                self.update("tool_call_update", toolCallId=call, name="shell", kind="execute",
-                            status="in_progress", title=args["command"], rawInput=args)
+                self.tools[call] = args
+                self.running_tool(call)
             case {"type": "job", "call": call}:
                 self.jobs.add(call)
                 self.state()
             case {"type": "block", "call": call, "block": block}:
-                self.tools.discard(call)
+                self.tools.pop(call, None)
                 output = block["output"][0]["text"]
                 status = "completed" if output.startswith("[exit 0]") else "failed"
                 if output.startswith("[killed]"):
@@ -238,6 +249,7 @@ class ConversationV1(Conversation):
         if event["type"] == "accepted":
             self.index += 1
             ident = event["id"]
+            self.inserted.add(ident)
             content = self.inputs.pop(ident)
             if ident in self.pending:
                 self.active_request = self.pending.pop(ident)[0]
@@ -356,6 +368,8 @@ class Server:
                 view.task = asyncio.create_task(view.drive())
             if cursor and self.version == 2:
                 view.update("replay_complete")
+        if not new and self.version == 2:
+            self.sessions[sid].synchronize()
         result = dict(sessionId=sid) if new else {}
         if options := self.sessions[sid].options():
             result["configOptions"] = options
@@ -402,6 +416,8 @@ class Server:
             if current:
                 await current.close()
                 del self.sessions[sid]
+                if not current.inserted:  # Never prompted, so nothing to resume.
+                    shutil.rmtree(self.root / sid, ignore_errors=True)
             return {}
         if not current or current.task.done():
             raise Failure(-32002, "Inactive session")

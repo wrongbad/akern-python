@@ -83,6 +83,8 @@ to reconnect without history. Set it to `{"type":"start"}` to replay the
 retained transcript before the response. An idempotencyKey reuses an inserted
 message ID within the session. Foreground cancellation preserves background
 work. Closing releases the whole session, including running commands.
+A session closed before its first prompt is discarded. Resuming a session that is still open
+reports its running commands and current state again, without restarting anything.
 
 ## Local checks
 

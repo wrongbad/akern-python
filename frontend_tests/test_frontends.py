@@ -138,7 +138,8 @@ raise SystemExit(main())
         await self.rpc("session/list")
         self.assertEqual(self.out[-1]["result"]["sessions"][0]["sessionId"], sid)
         await self.rpc("session/resume", sessionId=sid, cwd=str(self.root), replayFrom={"type":"start"})
-        self.assertEqual(self.out[-2]["params"]["update"]["sessionUpdate"], "replay_complete")
+        self.assertEqual([u["sessionUpdate"] for u in self.updates()[-2:]], ["replay_complete", "state_update"])
+        self.assertEqual(self.updates()[-1]["state"], "idle")
         await self.rpc("session/prompt", 4, **params)
         self.assertEqual(self.out[-1]["result"], result)
 
@@ -173,6 +174,33 @@ raise SystemExit(main())
             self.assertTrue(any(u.get("state") == "idle" and u["background"] for u in self.updates()))
             self.assertIn(str(self.root), next(u["content"][0]["content"]["text"]
                           for u in self.updates() if u.get("status") == "completed"))
+
+    async def test_resume_of_a_live_session_reports_its_jobs(self):
+        async def shell(request, say):
+            if len(request["input"]) == 1:
+                call = dict(type="function_call", name="shell", call_id="c1",
+                            arguments=json.dumps(dict(command="sleep .5", wait=0)))
+                return [call], done("tool_use")[1]
+            return done()
+
+        with patch.object(responses, "respond", shell):
+            sid = await self.session()
+            await self.rpc("session/prompt", 2, sessionId=sid, prompt=[acp.text("wait")])
+            await self.until(lambda: any(u.get("state") == "idle" for u in self.updates()))
+            for replay in ({}, dict(replayFrom={"type": "start"})):
+                await self.rpc("session/resume", sessionId=sid, cwd=str(self.root), **replay)
+                self.assertIn("result", self.out[-1])
+                call, state = self.updates()[-2:]
+                self.assertEqual((call["sessionUpdate"], call["status"]), ("tool_call_update", "in_progress"))
+                self.assertEqual(state["state"], "idle")
+                self.assertEqual(state["background"], [dict(type="tool_call", toolCallId=call["toolCallId"])])
+            await self.until(lambda: any(u.get("status") == "completed" for u in self.updates()))
+
+    async def test_closing_an_unused_session_discards_it(self):
+        sid = await self.session()
+        await self.rpc("session/close", 2, sessionId=sid)
+        await self.rpc("session/list", 3)
+        self.assertEqual(self.out[-1]["result"]["sessions"], [])
 
     async def test_acp_offers_models_and_switches(self):
         used = []
