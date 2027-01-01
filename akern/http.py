@@ -47,3 +47,30 @@ async def models():
     names = [row["id"] for row in reply["data"]]
     names = [name for name in names if name.isprintable() and len(name) <= 512]
     return names, {c["name"]: c["status"] for c in reply.get("connections") or []}
+
+
+class NoSignin(Exception):
+    """The endpoint can't sign anyone in. It may be an older akern-proxy, or something else."""
+
+
+class Denied(ValueError):
+    """The proxy won't do this sign-in for a client."""
+
+
+async def signin(method, id="", **body):
+    """Have akern-proxy start, check, continue or cancel a sign-in. It keeps the credentials."""
+    base = os.environ["AKERN_BASE_URL"].rstrip("/")
+    key = os.environ.get("AKERN_API_KEY")
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    async with httpx.AsyncClient(timeout=httpx.Timeout(45, connect=6)) as client:
+        reply = await client.request(
+            method, f"{base}/signins{id and '/' + id}", headers=headers, json=body or None
+        )
+    try:
+        data = reply.json()
+        why = data["error"]["message"] if reply.is_error else None
+    except ValueError, TypeError, KeyError:
+        raise NoSignin from None
+    if why is not None:
+        raise (Denied if reply.status_code == 409 else ValueError)(why)
+    return data

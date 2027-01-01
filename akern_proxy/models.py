@@ -106,7 +106,10 @@ async def catalog():
     data = []
     for name, models in zip(ready, found, strict=True):
         if isinstance(models, BaseException):
-            states[name] = "model list unavailable"  # the reason could hold private details
+            response = getattr(models, "response", models)
+            expired = 401 in (getattr(models, "status", 0), getattr(response, "status_code", 0))
+            # Other reasons could hold private details.
+            states[name] = SIGNED_OUT if expired else "model list unavailable"
             continue
         data += [
             {"id": f"{name}/{model}", "object": "model", "created": 0, "owned_by": name}

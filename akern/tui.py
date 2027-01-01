@@ -190,9 +190,6 @@ class Terminal:
 
         try:
             async with in_terminal():
-                if command == "/login" and os.environ.get("AKERN_BASE_URL"):
-                    note("Sign in at the remote proxy. For akbox, run akbox proxy login chatgpt on the host.")
-                    return
                 model = await setup(self.model, pick=command == "/model", force_login=command == "/login")
             if model:
                 self.select(model)
@@ -208,21 +205,19 @@ class Terminal:
         model_error = error.code == "model_not_found" or re.search(r"model.*(not|unavailable|unknown|invalid|support)|unknown model|invalid model", why, re.I)
         if not (auth or model_error) or self.draining:
             return None
-        remote = os.environ.get("AKERN_BASE_URL")
         async with in_terminal():
-            if auth and remote:
-                note("Remote login required. With akbox, run akbox proxy login chatgpt on the host.", GOLD)
-                choices = ["Retry after signing in", "Choose model and retry"]
-            elif auth:
+            if auth:
                 note(f"Sign in to {self.model.partition('/')[0]} to continue.", GOLD)
                 choices = ["Sign in and retry", "Choose model and retry"]
+                if os.environ.get("AKERN_BASE_URL"):
+                    choices.insert(1, "Retry")  # the endpoint's own login may have been fixed
             else:
                 note(f"{self.model} was rejected. Choose another model to continue.", GOLD)
                 choices = ["Choose model and retry"]
             action = await choose("Keep this turn", choices + ["Cancel turn"])
             if not action or action == "Cancel turn":
                 return False
-            if action.startswith("Retry"):
+            if action == "Retry":
                 return self.model
             model = await setup(self.model, pick=action.startswith("Choose"),
                                 force_login=action.startswith("Sign in"))

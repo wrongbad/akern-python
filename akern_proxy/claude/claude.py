@@ -161,7 +161,11 @@ def failure(result: dict) -> Failed:
     )
     status = result.get("api_error_status")
     if not isinstance(status, int):
-        status = 429 if "limit" in why.lower() and "reset" in why.lower() else 500
+        # Without a login it asks the API nothing, so there is no status. A retry can't help.
+        if why.startswith(("Not logged in", "Failed to authenticate")):
+            status = 401
+        else:
+            status = 429 if "limit" in why.lower() and "reset" in why.lower() else 500
     kinds = {
         400: "invalid_request_error",
         401: "authentication_error",

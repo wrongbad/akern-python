@@ -14,6 +14,7 @@ from .bridge import ProviderError
 
 AUTH = "https://auth.openai.com"
 DEVICE = AUTH + "/api/accounts/deviceauth"
+DEVICE_PAGE = AUTH + "/codex/device"
 CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 
 
@@ -41,14 +42,18 @@ def tokens(data, previous=None):
 
 
 def show_device_login(code, *, browser=True):
-    url = f"{AUTH}/codex/device"
+    url = DEVICE_PAGE
     tty = sys.stdout.isatty()
     link = url
     if tty and os.environ.get("TERM") != "dumb" and "NO_COLOR" not in os.environ:
         link = f"\033]8;;{url}\033\\{url}\033]8;;\033\\"
     print(f"Open this page to sign in:\n{link}\nEnter {code}. Keep this code private.", flush=True)
-    if (not browser or not tty or os.getenv("AKERN_NO_BROWSER")
-            or any(os.getenv(k) for k in ("SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY", "CI"))):
+    if (
+        not browser
+        or not tty
+        or os.getenv("AKERN_NO_BROWSER")
+        or any(os.getenv(k) for k in ("SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY", "CI"))
+    ):
         return
     if sys.platform not in ("darwin", "win32") and not (
         os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")
@@ -56,11 +61,16 @@ def show_device_login(code, *, browser=True):
         return
     try:
         webbrowser.open(url, new=2)
-    except (OSError, webbrowser.Error):
+    except OSError, webbrowser.Error:
         pass  # The plain URL is always available.
 
 
 def login(*, browser=True):
+    return device_login(lambda url, code: show_device_login(code, browser=browser))
+
+
+def device_login(show, pause=None):
+    """Show a page and a code, and wait until someone has entered it. Returns the tokens."""
     with httpx.Client(timeout=30) as client:
         code = (
             client.post(DEVICE + "/usercode", json={"client_id": CLIENT_ID})
@@ -68,10 +78,10 @@ def login(*, browser=True):
             .json()
         )
         user_code = code.get("user_code") or code["usercode"]
-        show_device_login(user_code, browser=browser)
+        show(DEVICE_PAGE, user_code)
         deadline = time.monotonic() + min(int(code.get("expires_in") or 900), 900)
         while time.monotonic() < deadline:
-            time.sleep(max(1, int(code.get("interval") or 5)))
+            (pause or time.sleep)(max(1, int(code.get("interval") or 5)))
             reply = client.post(
                 DEVICE + "/token",
                 json={"device_auth_id": code["device_auth_id"], "user_code": user_code},

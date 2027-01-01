@@ -53,7 +53,7 @@ is no list, you can try again, choose another provider or type a model ID.
   It retains up to 100 recent entries within a roughly 12-million-character budget.
   The session keeps the original command files under `SESSION.d/calls/`.
   Thinking headings appear only for provider-supplied reasoning summaries.
-- `/model` changes the model for the next turn. `/login` renews local credentials.
+- `/model` changes the model for the next turn. `/login` signs in again.
 - `/help` shows shortcuts. Enter sends and Alt+Enter adds a newline to a draft.
 - Ctrl+C clears the draft, aborts work or quits when idle. Ctrl+D on an empty
   draft finishes outstanding work. Ctrl+Q exits immediately.
@@ -63,8 +63,8 @@ separately for each remote endpoint. AKERN_MODEL takes priority at launch.
 The plain CLI and ACP keep using the environment. If authentication expires
 or a model is rejected, choose a repair and retry without retyping the prompt.
 Changing providers before retrying sends the existing context to the new provider.
-For AKERN_BASE_URL, sign in at the remote service. With akbox, use
-`akbox proxy login chatgpt` on the host, then retry in the same session.
+With AKERN_BASE_URL set to an akern-proxy, such as in nuthouse, ChatGPT and Claude
+sign-ins work the same way. You open a link in your browser, and the proxy keeps the login.
 
 ChatGPT device login prints a clickable URL and opens the page on a local
 graphical terminal. Use `akern-proxy login chatgpt --no-browser` or set

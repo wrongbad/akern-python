@@ -73,6 +73,32 @@ curl -N http://127.0.0.1:8377/v1/responses -H 'Content-Type: application/json' \
 `connection/model`, the names that `/v1/responses` takes. A `connections` field
 gives the status of each connection, including those not signed in.
 
+### Sign in over HTTP
+
+A client that only has the HTTP API can sign in to `chatgpt` and `claude`. akern does this
+when you pick a provider that isn't signed in.
+
+| Request | |
+|---|---|
+| `POST /v1/signins` `{"connection": "claude"}` | Starts, in place of an earlier unfinished one. Returns `id`, `state`, `url`, a `code` to enter on that page, and `paste` if the page gives a code to send back |
+| `GET /v1/signins/ID` | `state` is `waiting`, `done` or `failed`, with a `message` |
+| `POST /v1/signins/ID` `{"code": "..."}` | Sends the code from the page |
+| `DELETE /v1/signins/ID` | Cancels |
+
+Assume that an agent can call these too. What it can and can't do:
+
+- Responses never contain tokens. A pasted Claude code works only with the Claude CLI process
+  that made the link.
+- It can't change whose account a login uses. ChatGPT logins only renew for the same account,
+  and a working Claude login is left alone. Use `akern-proxy login` to switch.
+- It can cancel your unfinished sign-in by starting another.
+- If a provider has no login, or Claude's has expired, it could complete a sign-in with someone
+  else's account, which would then see your prompts. It needs internet access or a helper for that.
+- API keys can't be added this way, because the agent's commands could read one as you type it.
+
+Anything in the agent's container could also draw a fake sign-in screen. Only approve a
+sign-in that you started, and check that the page is on `auth.openai.com` or `claude.ai`.
+
 The [Python API](__init__.py) yields the same events as the SSE
 stream. The HTTP server also accepts non-streaming requests.
 

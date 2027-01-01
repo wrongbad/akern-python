@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import sys
 import tempfile
+from contextlib import suppress
 
 ROWS = 10  # of a list, on screen at once
 AGAIN, OTHER, TYPE = "Try again", "Choose another provider", "Type a model ID"
@@ -17,10 +18,13 @@ def clean(value):
 
 
 def note(message, color="ansicyan"):
-    from prompt_toolkit import print_formatted_text
-    from prompt_toolkit.formatted_text import FormattedText
+    """Print a line between prompts. Print it now: while an editor is suspended,
+    prompt_toolkit's own function would print it later, and out of order."""
+    from prompt_toolkit.application import get_app_session
+    from prompt_toolkit.renderer import print_formatted_text
+    from prompt_toolkit.styles import default_ui_style
 
-    print_formatted_text(FormattedText([(color, clean(message))]))
+    print_formatted_text(get_app_session().output, [(color, clean(message) + "\n")], default_ui_style())
 
 
 def preference():
@@ -174,23 +178,156 @@ async def catalog(name):
     return await models.available(name)
 
 
-async def pick_model(label, options, problem, *, current=None, other=True, typed=True):
+async def pick_model(label, options, problem, *, current=None, other=True):
     """Return a model, None to cancel, or what to do instead: AGAIN or OTHER."""
     if options:
         return await choose(label, options, manual=True, current=current)
     note(problem, "ansiyellow")
-    actions = [AGAIN, *([OTHER] if other else []), *([TYPE] if typed else [])]
+    actions = [AGAIN, *([OTHER] if other else []), TYPE]
     action = await choose("No models yet", actions)
     return await choose(label, [], manual=True) if action == TYPE else action
 
 
+def show_link(url):
+    """Print a link that stays whole when it wraps, so that a terminal can open or copy it."""
+    from prompt_toolkit.application import get_app_session
+    from prompt_toolkit.utils import get_cwidth
+
+    output = get_app_session().output
+    text = f"\033[36m{url}\033[0m"
+    if os.environ.get("TERM") == "dumb" or "NO_COLOR" in os.environ:
+        text = url
+    elif get_cwidth(url) <= output.get_size().columns:
+        text = f"\033[4;36m{url}\033[0m"
+    else:
+        # Some terminals can't click a wrapped link, but those that know this escape can.
+        text = f"\033]8;;{url}\033\\{text}\033]8;;\033\\"
+    output.write_raw(text + "\r\n\r\n")
+    output.flush()
+
+
+async def wait_for_signin(info, interval=2):
+    """Show that the sign-in is under way until it ends. Returns how, or None if canceled."""
+    import httpx
+    from prompt_toolkit import Application
+    from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.layout import HSplit, Layout, Window
+    from prompt_toolkit.layout.controls import FormattedTextControl
+    from prompt_toolkit.widgets import TextArea
+    from .http import signin
+
+    field = TextArea(prompt="Code from that page  › ", multiline=False, height=1, style="bold")
+    keys = KeyBindings()
+    problem, sent = "", False
+
+    def status():
+        if problem:
+            return [("ansiyellow", f"  {clean(problem)}\n"), ("ansibrightblack", "  Ctrl+C cancel")]
+        if sent:
+            text = "Checking the code …"
+        elif info["paste"]:
+            text = "Paste the code, then Enter"
+        else:
+            text = "Waiting for you to finish in the browser …"
+        return [("ansibrightblack", f"  {text} · Ctrl+C cancel")]
+
+    @keys.add("enter")
+    async def send(event):
+        nonlocal problem, sent
+        code = field.text.strip()
+        if not info["paste"] or not code or sent:
+            return
+        problem, sent = "", True
+        event.app.invalidate()
+        try:
+            await signin("POST", info["id"], code=code)
+        except ValueError as exc:
+            problem, sent = str(exc), False
+            field.text = ""
+        except httpx.HTTPError:
+            problem, sent = "Could not reach the proxy. Press Enter to send the code again.", False
+
+    @keys.add("c-c")
+    @keys.add("c-d")
+    def cancel(event):
+        event.app.exit()
+
+    window = Window(FormattedTextControl(status, focusable=True, show_cursor=False),
+                    dont_extend_height=True, wrap_lines=True)
+    layout = Layout(HSplit([field, window]) if info["paste"] else window)
+    app = Application(layout=layout, key_bindings=keys, erase_when_done=True)
+
+    async def watch():
+        misses = 0
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                latest = await signin("GET", info["id"])
+                misses = 0
+            except ValueError as exc:
+                latest = {"state": "failed", "message": str(exc)}
+            except httpx.HTTPError:
+                if (misses := misses + 1) < 5:
+                    continue
+                latest = {"state": "failed", "message": "The proxy stopped answering."}
+            if latest["state"] != "waiting":
+                if app.is_running and not app.is_done:
+                    app.exit(result=latest)
+                return
+
+    return await app.run_async(pre_run=lambda: app.create_background_task(watch()))
+
+
+async def remote_login(name):
+    """Sign in through the proxy, which keeps the login. True once done, None if given up."""
+    import httpx
+    from .http import Denied, NoSignin, signin
+
+    while True:
+        note(f"Signing in to {name} …", "ansibrightblack")
+        try:
+            info = await signin("POST", connection=name)
+            if info["state"] == "waiting":
+                if not re.fullmatch(r"https://[!-~]+", info["url"]):
+                    raise ValueError("The proxy gave an invalid link.")
+                note(f"Open this link in your browser to sign in to {name}:", "bold")
+                show_link(info["url"])
+                if info["code"]:
+                    note(f"Enter this code there:  {info['code']}\n", "bold")
+                try:
+                    result = await wait_for_signin(info)
+                finally:
+                    # If it has ended, this only makes the proxy forget it.
+                    with suppress(NoSignin, ValueError, httpx.HTTPError):
+                        await signin("DELETE", info["id"])
+                if result is None:
+                    return None
+                info = result
+            if info["state"] == "done":
+                note(info["message"] or f"✓ Signed in to {name}", "ansigreen")
+                return True
+            problem = info["message"]
+        except NoSignin:
+            problem = "This endpoint can't sign you in from here. If it is akern-proxy, update it."
+        except Denied as exc:
+            problem = (f"{exc}\n  nuthouse proxy login {name}    with nuthouse, on the host\n"
+                       f"  akern-proxy login {name}       otherwise")
+        except ValueError as exc:
+            problem = str(exc)
+        except httpx.HTTPError as exc:
+            problem = f"Could not reach the proxy: {exc or type(exc).__name__}"
+        note(problem, "ansiyellow")
+        if await choose("Not signed in", [AGAIN, OTHER]) != AGAIN:
+            return None
+
+
 async def remote(current):
-    """Choose from what the endpoint lists. Its logins are out of reach from here."""
+    """Choose from what the endpoint lists. If it is akern-proxy, it can also sign in."""
     import httpx
     from .http import models
 
     provider, _, model = current.partition("/")
-    name = None
+    name = signed_in = None
     while True:
         note("Looking up models …", "ansibrightblack")
         problem, listed, states = "The endpoint lists no models.", [], {}
@@ -212,18 +349,18 @@ async def remote(current):
                 name = await choose("Provider", list(states), current=provider, hints=hints)
             if not name:
                 return
-            if signed_out := states[name] == "not signed in":
-                problem = (f"{name} is not signed in. Sign in where the proxy runs, then try again:\n"
-                           f"  nuthouse proxy login {name}    with nuthouse, on the host\n"
-                           f"  akern-proxy login {name}       otherwise")
-            else:
-                problem = f"{name} gave no model list."
+            if states[name] == "not signed in" and signed_in != name:
+                if await remote_login(name):
+                    signed_in = name
+                else:
+                    name = None
+                continue
+            problem = f"{name} gave no model list."
             options = [s.removeprefix(name + "/") for s in listed if s.startswith(name + "/")]
             picked = await pick_model(f"{name} model", options, problem,
-                                      current=model if name == provider else None,
-                                      typed=not signed_out)
+                                      current=model if name == provider else None)
             if picked == OTHER:
-                name = None
+                name = signed_in = None
             if picked and picked not in (AGAIN, OTHER):
                 picked = f"{name}/{picked.removeprefix(name + '/')}"
         if picked not in (AGAIN, OTHER):
@@ -232,6 +369,9 @@ async def remote(current):
 
 async def configure(current="", *, force_login=False, pick=False):
     if os.environ.get("AKERN_BASE_URL"):
+        provider, _, model = current.partition("/")
+        if force_login and not (model and await remote_login(provider)):
+            pick = True
         return current if current and not pick else await remote(current)
 
     from akern_proxy import config, models

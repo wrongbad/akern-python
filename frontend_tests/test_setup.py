@@ -37,19 +37,63 @@ class Setup(unittest.IsolatedAsyncioTestCase):
         os.environ["AKERN_MODEL"] = "other/explicit"
         self.assertEqual(setup.default_model(), "other/explicit")
 
-    async def test_external_endpoint_never_prompts_for_local_secret(self):
+    async def test_external_endpoint_signs_in_through_it(self):
         setup.remember("chatgpt/a")
         os.environ["AKERN_BASE_URL"] = "http://localhost:8377/v1"
         self.assertFalse(setup.default_model())
-        states = {"chatgpt": "ready", "claude": "not signed in"}
-        listed = ["chatgpt/new", "chatgpt/old"]
-        with patch.object(setup, "login") as login, patch.object(setup, "note") as note, \
-                patch("akern.http.models", return_value=(listed, states)), \
-                patch.object(setup, "choose", side_effect=["claude", setup.OTHER, "chatgpt", "new"]) as menu:
-            self.assertEqual(await setup.setup(), "chatgpt/new")
+        states = [{"chatgpt": "ready", "claude": "not signed in"}] * 2
+        states.append({"chatgpt": "ready", "claude": "ready"})
+        listed = [(["chatgpt/new", "claude/opus"], state) for state in states]
+        with patch.object(setup, "login") as login, patch.object(setup, "note"), \
+                patch("akern.http.models", side_effect=listed), \
+                patch.object(setup, "remote_login", side_effect=[None, True]) as remote, \
+                patch.object(setup, "choose", side_effect=["claude", "claude", "opus"]) as menu:
+            self.assertEqual(await setup.setup(), "claude/opus")
             login.assert_not_called()
-            self.assertIn("nuthouse proxy login claude", note.call_args_list[1].args[0])
-            self.assertEqual(menu.call_args.args[1], ["new", "old"])
+            self.assertEqual(remote.await_count, 2)
+            self.assertEqual(menu.call_args.args[1], ["opus"])
+        with patch.object(setup, "remote_login", return_value=True) as remote:
+            self.assertEqual(await setup.setup("claude/opus", force_login=True), "claude/opus")
+            remote.assert_awaited_once_with("claude")
+
+    @unittest.skipUnless(importlib.util.find_spec("prompt_toolkit"), "tui extra")
+    async def test_remote_login_screen(self):
+        from prompt_toolkit.application import create_app_session
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+
+        from akern import http
+
+        info = dict(id="x", state="waiting", message="", url="https://claude.ai/o", code=None, paste=True)
+        sent, state = [], "waiting"
+
+        async def signin(method, id="", **body):
+            nonlocal state
+            sent.append((method, body))
+            if method == "POST" and id:
+                if "#" not in body["code"]:
+                    raise ValueError("incomplete")
+                state = "done"
+            return {**info, "state": state}
+
+        wait = setup.wait_for_signin
+        with create_pipe_input() as keys, create_app_session(input=keys, output=DummyOutput()), \
+                patch.object(http, "signin", signin), patch.object(setup, "note"), \
+                patch.object(setup, "wait_for_signin", lambda info: wait(info, .02)):
+            task = asyncio.create_task(setup.remote_login("claude"))
+            keys.send_text("half\r")
+            async with asyncio.timeout(3):
+                while ("POST", {"code": "half"}) not in sent:
+                    await asyncio.sleep(.01)
+                keys.send_text("a#b\r")
+                self.assertTrue(await task)
+                self.assertEqual(sent[-1][0], "DELETE")
+                state = "waiting"
+                task = asyncio.create_task(setup.remote_login("claude"))
+                await asyncio.sleep(.05)
+                keys.send_text("\x03")
+                self.assertIsNone(await task)
+            self.assertEqual(sent[-1][0], "DELETE")
 
     async def test_external_endpoint_without_connections_or_list(self):
         os.environ["AKERN_BASE_URL"] = "http://localhost:4000/v1"
