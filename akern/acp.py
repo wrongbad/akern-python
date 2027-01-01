@@ -11,6 +11,9 @@ from uuid import UUID, uuid4, uuid5
 
 from .interface import Agent
 from .stdio import json_line, read_lines
+from .tui_setup import default_model, remember
+
+LOOKUP = 10  # seconds a request waits for the model list, which can arrive later
 
 
 class Failure(Exception):
@@ -20,6 +23,17 @@ class Failure(Exception):
 
 def text(value):
     return dict(type="text", text=value)
+
+
+async def available_models():
+    """What the signed-in providers offer, or what the endpoint at AKERN_BASE_URL lists."""
+    if os.environ.get("AKERN_BASE_URL"):
+        from .http import models
+
+        return (await models())[0]
+    from akern_proxy.models import catalog
+
+    return [row["id"] for row in (await catalog())["data"]]
 
 
 def prompt_text(parts):
@@ -44,7 +58,7 @@ class Conversation:
         self.server = server
         self.sid = sid
         self.cwd = cwd
-        self.core = Agent(server.root / sid / "events", cwd)
+        self.core = Agent(server.root / sid / "events", cwd, model=self.saved_model())
         self.pending = {}
         self.inserted = set()
         self.inputs = {}
@@ -60,6 +74,37 @@ class Conversation:
     def update(self, update_kind, **data):
         params = dict(sessionId=self.sid, update=dict(sessionUpdate=update_kind, **data))
         self.server.write(dict(jsonrpc="2.0", method="session/update", params=params))
+
+    def saved_model(self):
+        """What was picked in this session, else the preferred model, else the first listed."""
+        file = self.server.root / self.sid / "model"
+        picked = file.read_text() if file.is_file() else default_model()
+        return picked or next(iter(self.server.models), "")
+
+    def pick(self, model):
+        self.core.set_model(model)
+        (self.server.root / self.sid / "model").write_text(model)
+        try:
+            remember(model)  # New sessions start with it, as in akern-tui.
+        except OSError as exc:
+            print(f"akern-acp: could not save the preferred model: {exc}", file=sys.stderr)
+
+    def options(self):
+        """The model selector. It needs a current value, so there is none without a model."""
+        current, names = self.core.model, self.server.models
+        if not current:
+            return []
+        if current not in names:
+            names = [current, *names]
+        ident = "id" if self.server.version == 1 else "configId"
+        choices = [dict(value=name, name=name) for name in names]
+        return [{ident: "model", "name": "Model", "category": "model", "type": "select",
+                 "currentValue": current, "options": choices}]
+
+    def models_changed(self):
+        if not self.core.model and self.server.models:
+            self.core.set_model(self.server.models[0])
+        self.update("config_option_update", configOptions=self.options())
 
     def state(self, reason=None):
         args = dict(state="running" if self.running else "idle",
@@ -222,12 +267,44 @@ class Server:
         self.write = write
         self.sessions = {}
         self.version = None
+        self.models = []
+        self.lookup = None
 
     def reply(self, request, result):
         self.write(dict(jsonrpc="2.0", id=request, result=result))
 
     def error(self, request, code, message):
         self.write(dict(jsonrpc="2.0", id=request, error=dict(code=code, message=message)))
+
+    async def look_up(self):
+        try:
+            names = await available_models()
+        except Exception as exc:
+            print(f"akern-acp: could not list models: {exc or type(exc).__name__}", file=sys.stderr)
+            return
+        if names and names != self.models:
+            self.models = names
+            for session in self.sessions.values():
+                session.models_changed()
+
+    async def refresh(self):
+        """Look up the models again. A slow answer reaches open sessions as an update."""
+        if self.lookup is None or self.lookup.done():
+            self.lookup = asyncio.create_task(self.look_up())
+        await asyncio.wait({self.lookup}, timeout=LOOKUP)
+
+    async def configure(self, current, params):
+        value = params.get("value")
+        if params.get("configId") != "model" or params.get("type", "id") != "id":
+            raise ValueError("unknown config option")
+        if not isinstance(value, str) or not value.isprintable() or not 0 < len(value) <= 512:
+            raise ValueError("expected a model ID")
+        if value not in self.models and value != current.core.model:
+            await self.refresh()
+            if self.models and value not in self.models:
+                raise ValueError(f"{value} is not one of the listed models")
+        current.pick(value)
+        return dict(configOptions=current.options())
 
     def listing(self, params):
         cwd = directory(params["cwd"]) if params.get("cwd") is not None else None
@@ -279,7 +356,10 @@ class Server:
                 view.task = asyncio.create_task(view.drive())
             if cursor and self.version == 2:
                 view.update("replay_complete")
-        return dict(sessionId=sid) if new else {}
+        result = dict(sessionId=sid) if new else {}
+        if options := self.sessions[sid].options():
+            result["configOptions"] = options
+        return result
 
     async def dispatch(self, method, params, request):
         if method == "initialize":
@@ -306,11 +386,13 @@ class Server:
             raise Failure(-32002, "Initialize first")
         if method == "session/list":
             return self.listing(params)
+        if method in ("session/new", "session/resume", "session/load"):
+            await self.refresh()
         if self.version == 1 and method == "session/load":
             return self.open(dict(params, replayFrom={"type": "start"}), False)
         if method in ("session/new", "session/resume"):
             return self.open(params, method == "session/new")
-        if method not in ("session/prompt", "session/cancel", "session/close"):
+        if method not in ("session/prompt", "session/cancel", "session/close", "session/set_config_option"):
             raise Failure(-32601, "Method not found")
         sid = params.get("sessionId")
         if not isinstance(sid, str):
@@ -326,6 +408,15 @@ class Server:
         if method == "session/cancel":
             current.core.submit(dict(type="abort"))
             return {}
+        if method == "session/set_config_option":
+            return await self.configure(current, params)
+        if not current.core.model:
+            await self.refresh()  # There may be a sign-in since.
+        if not current.core.model:
+            raise Failure(-32000, "No models are available: the endpoint at AKERN_BASE_URL lists none"
+                          if os.environ.get("AKERN_BASE_URL") else
+                          "No models are available. Sign in to a provider with akern-proxy login "
+                          "chatgpt (or claude, or openrouter), then send the message again")
         current.prompt(request, params)
         return None  # The negotiated version decides when to reply.
 
@@ -366,6 +457,8 @@ class Server:
                 await self.handle(line)
                 await asyncio.sleep(0)
         finally:
+            if self.lookup:
+                self.lookup.cancel()
             await asyncio.gather(*(s.close() for s in self.sessions.values()))
 
 

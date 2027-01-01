@@ -33,6 +33,14 @@ class Frontends(unittest.IsolatedAsyncioTestCase):
         self.provider = patch.object(responses, "respond", fake)
         self.provider.start()
         self.addCleanup(self.provider.stop)
+        self.models = ["test/new", "test/old"]
+        env = dict(XDG_CONFIG_HOME=temp.name, AKERN_MODEL="", AKERN_BASE_URL="")
+        for change in (patch.dict(os.environ, env), patch.object(acp, "available_models", self.listed)):
+            change.start()
+            self.addCleanup(change.stop)
+
+    async def listed(self):
+        return self.models
 
     async def asyncTearDown(self):
         for session in self.server.sessions.values():
@@ -101,8 +109,11 @@ raise SystemExit(main())
             obj["id"] = ident
         await self.server.handle(json.dumps(obj))
 
-    async def session(self):
+    async def initialize(self):
         await self.rpc("initialize", protocolVersion=2, info=dict(name="test", version="1"))
+
+    async def session(self):
+        await self.initialize()
         self.assertEqual(self.out[-1]["result"]["protocolVersion"], 2)
         await self.rpc("session/new", cwd=str(self.root))
         return self.out[-1]["result"]["sessionId"]
@@ -163,6 +174,90 @@ raise SystemExit(main())
             self.assertIn(str(self.root), next(u["content"][0]["content"]["text"]
                           for u in self.updates() if u.get("status") == "completed"))
 
+    async def test_acp_offers_models_and_switches(self):
+        used = []
+
+        async def respond(request, say):
+            used.append(request["model"])
+            return done()
+
+        def option(result, ident="configId"):
+            [model] = result["configOptions"]
+            self.assertEqual((model[ident], model["category"]), ("model", "model"))
+            return model["currentValue"], [o["value"] for o in model["options"]]
+
+        async def prompt(number):
+            await self.rpc("session/prompt", sessionId=sid, prompt=[acp.text("hi")])
+            await self.until(lambda: len(used) == number and not self.server.sessions[sid].running)
+
+        with patch.object(responses, "respond", respond):
+            await self.initialize()
+            await self.rpc("session/new", 2, cwd=str(self.root), mcpServers=[])
+            sid = self.out[-1]["result"]["sessionId"]
+            self.assertEqual(option(self.out[-1]["result"]), ("test/new", self.models))
+            await prompt(1)
+            pick = dict(sessionId=sid, configId="model", type="id")
+            await self.rpc("session/set_config_option", 3, **pick, value="test/old")
+            self.assertEqual(option(self.out[-1]["result"])[0], "test/old")
+            await prompt(2)
+            self.assertEqual(used, ["test/new", "test/old"])
+            await self.rpc("session/set_config_option", 4, **pick, value="test/missing")
+            self.assertEqual(self.out[-1]["error"]["code"], -32602)
+
+            # The pick is the next session's default. Each session keeps its own.
+            await self.rpc("session/new", 5, cwd=str(self.root), mcpServers=[])
+            other = self.out[-1]["result"]
+            self.assertEqual(option(other)[0], "test/old")
+            await self.rpc("session/set_config_option", 6, **dict(pick, sessionId=other["sessionId"]),
+                           value="test/new")
+            await self.rpc("session/close", 7, sessionId=sid)
+            await self.rpc("session/resume", 8, sessionId=sid, cwd=str(self.root))
+            self.assertEqual(option(self.out[-1]["result"])[0], "test/old")
+
+            # AKERN_MODEL comes first, even when nothing lists it.
+            os.environ["AKERN_MODEL"] = "mine/explicit"
+            await self.rpc("session/new", 9, cwd=str(self.root), mcpServers=[])
+            self.assertEqual(option(self.out[-1]["result"]), ("mine/explicit", ["mine/explicit", *self.models]))
+
+        self.server = acp.Server(self.server.root, self.out.append)
+        await self.rpc("initialize", protocolVersion=1)
+        await self.rpc("session/new", 2, cwd=str(self.root), mcpServers=[])
+        option(self.out[-1]["result"], ident="id")
+
+    async def test_acp_without_models_says_how_to_sign_in(self):
+        self.models = []
+        await self.initialize()
+        await self.rpc("session/new", 2, cwd=str(self.root), mcpServers=[])
+        result = self.out[-1]["result"]
+        self.assertNotIn("configOptions", result)
+        prompt = dict(sessionId=result["sessionId"], prompt=[acp.text("hi")])
+        await self.rpc("session/prompt", 3, **prompt)
+        self.assertEqual(self.out[-1]["error"]["code"], -32000)
+        self.assertIn("akern-proxy login", self.out[-1]["error"]["message"])
+
+        self.models = ["test/new"]  # After a sign-in, the same session works.
+        await self.rpc("session/prompt", 4, **prompt)
+        await self.until(lambda: any(m.get("id") == 4 and "result" in m for m in self.out))
+        [update] = [m["params"]["update"] for m in self.out if m.get("method")
+                    and m["params"]["update"]["sessionUpdate"] == "config_option_update"]
+        self.assertEqual(update["configOptions"][0]["currentValue"], "test/new")
+
+    async def test_acp_slow_model_list_arrives_later(self):
+        ready = asyncio.Event()
+
+        async def slow():
+            await ready.wait()
+            return self.models
+
+        with patch.object(acp, "available_models", slow), patch.object(acp, "LOOKUP", .01):
+            await self.initialize()
+            await self.rpc("session/new", 2, cwd=str(self.root), mcpServers=[])
+            self.assertNotIn("configOptions", self.out[-1]["result"])
+            ready.set()
+            await self.until(lambda: self.out[-1].get("method") == "session/update")
+        update = self.out[-1]["params"]["update"]
+        self.assertEqual(update["sessionUpdate"], "config_option_update")
+
     async def test_invalid_acp_requests(self):
         await self.rpc("initialize", protocolVersion=0, info=dict(name="test", version="1"))
         self.assertEqual(self.out[-1]["error"]["code"], -32022)
@@ -214,7 +309,7 @@ raise SystemExit(main())
         await self.rpc("session/load", sessionId=sid, cwd=str(self.root), mcpServers=[])
         self.assertEqual([u["sessionUpdate"] for u in self.updates()][-2:],
                          ["user_message_chunk", "agent_message_chunk"])
-        self.assertEqual(self.out[-1]["result"], {})
+        self.assertEqual(list(self.out[-1]["result"]), ["configOptions"])
 
     async def test_v1_cancel(self):
         started = asyncio.Event()

@@ -60,7 +60,7 @@ is no list, you can try again, choose another provider or type a model ID.
 
 The TUI remembers your selection under `~/.config/akern/` (or XDG_CONFIG_HOME),
 separately for each remote endpoint. AKERN_MODEL takes priority at launch.
-The plain CLI and ACP keep using the environment. If authentication expires
+The plain CLI keeps using the environment. If authentication expires
 or a model is rejected, choose a repair and retry without retyping the prompt.
 Changing providers before retrying sends the existing context to the new provider.
 With AKERN_BASE_URL set to an akern-proxy, such as in nuthouse, ChatGPT and Claude
@@ -71,6 +71,9 @@ graphical terminal. Use `akern-proxy login chatgpt --no-browser` or set
 `AKERN_NO_BROWSER=1` to keep it manual. SSH and piped output skip auto-open.
 
 For an ACP v1 or v2 preview client, set the stdio agent command to `akern-acp`.
+The client's own model selector lists the models of every provider you are signed in to,
+or `/models` at AKERN_BASE_URL. A new session starts with AKERN_MODEL if it is set, then
+the last model picked there or in the TUI, then the first one listed.
 It uses the same environment and executes commands in the requested working
 directory **without asking for approval**. Only connect a trusted client.
 Read the [event and ACP interface](FRONTENDS.md) for details.
