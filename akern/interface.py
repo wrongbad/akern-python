@@ -75,6 +75,7 @@ class Agent:
 
     def __init__(self, path, cwd=None, *, model=None, repair=None):
         self.model = agent.MODEL if model is None else model
+        self.effort = agent.EFFORT
         self.repair = repair
         self._session = None
         self.path = Path(path).absolute()
@@ -87,6 +88,12 @@ class Agent:
         self.model = model
         if self._session is not None:
             self._session.model = model
+
+    def set_effort(self, effort):
+        """Change the reasoning effort for subsequent turns. Empty is the provider's default."""
+        self.effort = effort
+        if self._session is not None:
+            self._session.effort = effort
 
     @property
     def closed(self):
@@ -114,6 +121,7 @@ class Agent:
         with self.path.open("ab", buffering=0) as log:
             session = self._session = agent.Session(log, self.cwd)
             session.model = self.model
+            session.effort = self.effort
             session.repair = self.repair
 
             async def receive():

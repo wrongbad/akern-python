@@ -15,6 +15,7 @@ from .stdio import json_line, read_lines
 from .tui_setup import default_model, remember
 
 LOOKUP = 10  # seconds a request waits for the model list, which can arrive later
+EFFORTS = "low", "medium", "high"
 
 
 class Failure(Exception):
@@ -71,6 +72,9 @@ class Conversation:
         self.sid = sid
         self.cwd = cwd
         self.core = Agent(server.root / sid / "events", cwd, model=self.saved_model())
+        file = server.root / sid / "effort"
+        if file.is_file():
+            self.core.set_effort(file.read_text())
         self.pending = {}
         self.inserted = set()
         self.inputs = {}
@@ -101,8 +105,16 @@ class Conversation:
         except OSError as exc:
             print(f"akern-acp: could not save the preferred model: {exc}", file=sys.stderr)
 
+    def pick_effort(self, effort):
+        self.core.set_effort(effort)
+        (self.server.root / self.sid / "effort").write_text(effort)
+
+    def efforts(self):
+        """The levels every provider takes, and the one in use. Empty is the provider's default."""
+        return list(dict.fromkeys(["", *EFFORTS, self.core.effort]))
+
     def options(self):
-        """The model selector. It needs a current value, so there is none without a model."""
+        """The model and effort selectors. Without a model there is nothing to choose yet."""
         current, names = self.core.model, self.server.models
         if not current:
             return []
@@ -110,8 +122,11 @@ class Conversation:
             names = [current, *names]
         ident = "id" if self.server.version == 1 else "configId"
         choices = [dict(value=name, name=name) for name in names]
+        levels = [dict(value=level or "default", name=level or "Default") for level in self.efforts()]
         return [{ident: "model", "name": "Model", "category": "model", "type": "select",
-                 "currentValue": current, "options": choices}]
+                 "currentValue": current, "options": choices},
+                {ident: "effort", "name": "Thinking effort", "category": "thought_level",
+                 "type": "select", "currentValue": self.core.effort or "default", "options": levels}]
 
     def models_changed(self):
         if not self.core.model and self.server.models:
@@ -325,8 +340,14 @@ class Server:
 
     async def configure(self, current, params):
         value = params.get("value")
-        if params.get("configId") != "model" or params.get("type", "id") != "id":
+        if params.get("configId") not in ("model", "effort") or params.get("type", "id") != "id":
             raise ValueError("unknown config option")
+        if params["configId"] == "effort":
+            level = "" if value == "default" else value
+            if level not in current.efforts():
+                raise ValueError("unknown effort level")
+            current.pick_effort(level)
+            return dict(configOptions=current.options())
         if not isinstance(value, str) or not value.isprintable() or not 0 < len(value) <= 512:
             raise ValueError("expected a model ID")
         if value not in self.models and value != current.core.model:

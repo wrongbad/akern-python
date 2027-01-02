@@ -210,7 +210,8 @@ raise SystemExit(main())
             return done()
 
         def option(result, ident="configId"):
-            [model] = result["configOptions"]
+            [model, effort] = result["configOptions"]
+            self.assertEqual((effort[ident], effort["category"]), ("effort", "thought_level"))
             self.assertEqual((model[ident], model["category"]), ("model", "model"))
             return model["currentValue"], [o["value"] for o in model["options"]]
 
@@ -252,6 +253,37 @@ raise SystemExit(main())
         await self.rpc("session/new", 2, cwd=str(self.root), mcpServers=[])
         option(self.out[-1]["result"], ident="id")
 
+    async def test_acp_effort_applies_to_its_session(self):
+        used = []
+
+        async def respond(request, say):
+            used.append(request.get("reasoning"))
+            return done()
+
+        def effort(result):
+            return result["configOptions"][1]["currentValue"]
+
+        with patch.object(responses, "respond", respond):
+            sid = await self.session()
+            for number, level in enumerate(("high", "default"), 1):
+                await self.rpc("session/set_config_option", sessionId=sid, configId="effort",
+                               type="id", value=level)
+                self.assertEqual(effort(self.out[-1]["result"]), level)
+                await self.rpc("session/prompt", sessionId=sid, prompt=[acp.text("hi")])
+                await self.until(lambda: len(used) == number and not self.server.sessions[sid].running)
+            self.assertEqual(used, [{"effort": "high"}, None])
+            pick = dict(sessionId=sid, configId="effort", type="id")
+            await self.rpc("session/set_config_option", 3, **pick, value="extreme")
+            self.assertEqual(self.out[-1]["error"]["code"], -32602)
+
+            # It outlives a restart, and other sessions keep their own.
+            await self.rpc("session/set_config_option", 4, **pick, value="low")
+            await self.rpc("session/close", 5, sessionId=sid)
+            await self.rpc("session/resume", 6, sessionId=sid, cwd=str(self.root))
+            self.assertEqual(effort(self.out[-1]["result"]), "low")
+            await self.rpc("session/new", 7, cwd=str(self.root), mcpServers=[])
+            self.assertEqual(effort(self.out[-1]["result"]), "default")
+
     async def test_acp_without_models_says_how_to_sign_in(self):
         self.models = []
         await self.initialize()
@@ -286,7 +318,7 @@ raise SystemExit(main())
                 await self.initialize()
                 await self.rpc("session/new", 2, cwd=str(self.root), mcpServers=[])
                 options = self.out[-1]["result"].get("configOptions", [])
-                self.assertEqual([c["value"] for o in options for c in o["options"]], fast)
+                self.assertEqual([c["value"] for o in options[:1] for c in o["options"]], fast)
                 ready.set()
                 await self.until(lambda: self.out[-1].get("method") == "session/update")
             update = self.out[-1]["params"]["update"]

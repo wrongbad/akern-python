@@ -42,6 +42,7 @@ class Session:
     def __init__(self, log, cwd=None):
         self.cwd = cwd or Path.cwd()
         self.model = MODEL
+        self.effort = EFFORT
         self.repair = None
         self.log = log
         self.events = asyncio.Queue()
@@ -316,7 +317,7 @@ class Context:
     def request(self):
         request = {
             "model": self.session.model,
-            **({"reasoning": {"effort": EFFORT}} if EFFORT else {}),
+            **({"reasoning": {"effort": self.session.effort}} if self.session.effort else {}),
             "instructions": self.system,
             "prompt_cache_key": self.session.cache_key,
             "input": self.load(),

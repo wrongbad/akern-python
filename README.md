@@ -109,7 +109,7 @@ In scripts and agent instructions, set the model directly.
 echo "Review the diff" | AKERN_MODEL=claude/haiku akern
 ```
 
-Set `AKERN_EFFORT` for reasoning effort and `AKERN_SHELL` to change the shell from Bash.
+Set `AKERN_EFFORT` for reasoning effort (ACP clients can also choose it per session) and `AKERN_SHELL` to change the shell from Bash.
 
 ## Under the hood
 
