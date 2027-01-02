@@ -98,11 +98,21 @@ async def connections():
     return dict(sorted(states.items(), key=lambda item: item[1] != READY))
 
 
-async def catalog():
-    """All connections and their models, as an OpenAI model list with the connections added."""
+async def catalog(partial=None):
+    """All connections and their models, as an OpenAI model list with the connections added.
+
+    One connection can take much longer than the rest. Meanwhile, partial holds the IDs so far.
+    """
     states = await connections()
     ready = [name for name, state in states.items() if state == READY]
-    found = await asyncio.gather(*map(available, ready), return_exceptions=True)
+
+    async def ask(name):
+        models = await available(name)
+        if partial is not None:
+            partial.extend(f"{name}/{model}" for model in models)
+        return models
+
+    found = await asyncio.gather(*map(ask, ready), return_exceptions=True)
     data = []
     for name, models in zip(ready, found, strict=True):
         if isinstance(models, BaseException):

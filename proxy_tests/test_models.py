@@ -47,6 +47,9 @@ def test_catalog(monkeypatch, tmp_path):
             assert states["work"] == states["claude"] == models.READY
             assert states["broken"] == "model list unavailable"
             assert list(states)[-1] == "anthropic" and states["anthropic"] == models.SIGNED_OUT
+            partial = []
+            await models.catalog(partial)
+            assert sorted(partial) == ["claude/opus", "work/new", "work/old"]
             async with httpx.AsyncClient() as client:
                 url = str(proxy.make_url("/v1/models"))
                 assert (await client.get(url, headers={"Origin": "http://x"})).status_code == 403

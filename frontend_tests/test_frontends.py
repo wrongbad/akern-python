@@ -39,7 +39,7 @@ class Frontends(unittest.IsolatedAsyncioTestCase):
             change.start()
             self.addCleanup(change.stop)
 
-    async def listed(self):
+    async def listed(self, partial):
         return self.models
 
     async def asyncTearDown(self):
@@ -273,18 +273,25 @@ raise SystemExit(main())
     async def test_acp_slow_model_list_arrives_later(self):
         ready = asyncio.Event()
 
-        async def slow():
+        async def slow(partial):
+            partial.extend(fast)
             await ready.wait()
             return self.models
 
-        with patch.object(acp, "available_models", slow), patch.object(acp, "LOOKUP", .01):
-            await self.initialize()
-            await self.rpc("session/new", 2, cwd=str(self.root), mcpServers=[])
-            self.assertNotIn("configOptions", self.out[-1]["result"])
-            ready.set()
-            await self.until(lambda: self.out[-1].get("method") == "session/update")
-        update = self.out[-1]["params"]["update"]
-        self.assertEqual(update["sessionUpdate"], "config_option_update")
+        for fast in ([], ["test/old"]):
+            ready.clear()
+            self.out.clear()
+            self.server = acp.Server(self.server.root, self.out.append)
+            with patch.object(acp, "available_models", slow), patch.object(acp, "LOOKUP", .01):
+                await self.initialize()
+                await self.rpc("session/new", 2, cwd=str(self.root), mcpServers=[])
+                options = self.out[-1]["result"].get("configOptions", [])
+                self.assertEqual([c["value"] for o in options for c in o["options"]], fast)
+                ready.set()
+                await self.until(lambda: self.out[-1].get("method") == "session/update")
+            update = self.out[-1]["params"]["update"]
+            self.assertEqual(update["sessionUpdate"], "config_option_update")
+            self.assertEqual([c["value"] for c in update["configOptions"][0]["options"]], self.models)
 
     async def test_invalid_acp_requests(self):
         await self.rpc("initialize", protocolVersion=0, info=dict(name="test", version="1"))

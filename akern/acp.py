@@ -26,15 +26,26 @@ def text(value):
     return dict(type="text", text=value)
 
 
-async def available_models():
-    """What the signed-in providers offer, or what the endpoint at AKERN_BASE_URL lists."""
+async def available_models(partial):
+    """What the signed-in providers offer, or what the endpoint at AKERN_BASE_URL lists.
+
+    Until all of them answer, partial holds what the first ones offer.
+    """
     if os.environ.get("AKERN_BASE_URL"):
         from .http import models
 
-        return (await models())[0]
-    from akern_proxy.models import catalog
+        names, states = await models()
+    else:
+        from akern_proxy.models import catalog
 
-    return [row["id"] for row in (await catalog())["data"]]
+        found = await catalog(partial)
+        names = [row["id"] for row in found["data"]]
+        states = {row["name"]: row["status"] for row in found["connections"]}
+    for name, state in states.items():
+        # Signed out is normal for one connection while another works.
+        if state not in ("ready", "not signed in") or state != "ready" and not names:
+            print(f"akern-acp: {name}: {state}", file=sys.stderr)
+    return names
 
 
 def prompt_text(parts):
@@ -280,6 +291,7 @@ class Server:
         self.sessions = {}
         self.version = None
         self.models = []
+        self.partial = []
         self.lookup = None
 
     def reply(self, request, result):
@@ -289,11 +301,15 @@ class Server:
         self.write(dict(jsonrpc="2.0", id=request, error=dict(code=code, message=message)))
 
     async def look_up(self):
+        self.partial = []
         try:
-            names = await available_models()
+            names = await available_models(self.partial)
         except Exception as exc:
             print(f"akern-acp: could not list models: {exc or type(exc).__name__}", file=sys.stderr)
             return
+        self.offer(names)
+
+    def offer(self, names):
         if names and names != self.models:
             self.models = names
             for session in self.sessions.values():
@@ -304,6 +320,8 @@ class Server:
         if self.lookup is None or self.lookup.done():
             self.lookup = asyncio.create_task(self.look_up())
         await asyncio.wait({self.lookup}, timeout=LOOKUP)
+        if not self.lookup.done():
+            self.offer(list(dict.fromkeys([*self.partial, *self.models])))
 
     async def configure(self, current, params):
         value = params.get("value")
