@@ -35,9 +35,8 @@ multiline text as a single prompt.
     echo "Review the diff" | akern review
     printf '%s\n' '{"type":"send","id":"a","content":"Review the diff"}' | akern --json review
 
-For interactive editing, install the optional frontend from this checkout.
+For interactive editing, use the terminal frontend.
 
-    uv tool install --force -e '.[tui]'
     akern-tui review
 
 The interactive frontend uses normal terminal scrollback. On first use it

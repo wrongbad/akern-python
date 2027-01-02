@@ -4,10 +4,10 @@ version = "0.1.0"
 description = "A shell agent with a resumable session log"
 readme = "README.md"
 requires-python = ">=3.14"
-dependencies = ["tomli-w>=1.2", "aiohttp>=3.11", "httpx>=0.28", "anthropic>=2.25"]
+dependencies = ["tomli-w>=1.2", "aiohttp>=3.11", "httpx>=0.28", "anthropic>=2.25", "prompt-toolkit>=3.0.52,<4"]
 
 [project.optional-dependencies]
-tui = ["prompt-toolkit>=3.0.52,<4"]
+tui = []  # now a default dependency; kept so installs naming akern[tui] still work
 
 [project.scripts]
 akern = "akern.__main__:main"

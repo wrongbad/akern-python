@@ -298,7 +298,7 @@ def main():
     except ModuleNotFoundError as exc:
         if exc.name != "prompt_toolkit":
             raise
-        parser.error("install the tui extra: uv tool install --force './[tui]'")
+        parser.error("prompt-toolkit is missing; reinstall akern: uv tool install --force -e CHECKOUT")
     except KeyboardInterrupt:
         return 130
 

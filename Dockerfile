@@ -12,7 +12,7 @@ WORKDIR /src
 RUN UV_PYTHON_INSTALL_DIR=/py uv python install 3.14 \
  && mkdir -p /opt/agent/bin \
  && cp -a "$(dirname "$(dirname "$(realpath "$(UV_PYTHON_INSTALL_DIR=/py uv python find --managed-python 3.14)")")")" /opt/agent/python \
- && uv export --frozen --no-dev --extra tui --no-emit-project -q -o /tmp/requirements.txt \
+ && uv export --frozen --no-dev --no-emit-project -q -o /tmp/requirements.txt \
  && uv pip install --python /opt/agent/python/bin/python3.14 --target /opt/agent/site --require-hashes -r /tmp/requirements.txt
 RUN for entry in akern:akern akern-tui:akern.tui akern-acp:akern.acp akern-proxy:akern_proxy; do \
       printf '%s\n' '#!/bin/sh' 'root=$(dirname "$(readlink -f "$0")")/..' \

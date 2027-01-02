@@ -88,7 +88,7 @@ reports its running commands and current state again, without restarting anythin
 
 ## Local checks
 
-    uv run --extra tui python -m unittest discover -s frontend_tests -v
+    uv run python -m unittest discover -s frontend_tests -v
 
 These tests use a simulated model, real agent scheduling and a local shell.
 No API credentials are needed.

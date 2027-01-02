@@ -131,12 +131,8 @@ dependencies = [
     { name = "aiohttp" },
     { name = "anthropic" },
     { name = "httpx" },
-    { name = "tomli-w" },
-]
-
-[package.optional-dependencies]
-tui = [
     { name = "prompt-toolkit" },
+    { name = "tomli-w" },
 ]
 
 [package.dev-dependencies]
@@ -151,7 +147,7 @@ requires-dist = [
     { name = "aiohttp", specifier = ">=3.11" },
     { name = "anthropic", specifier = ">=2.25" },
     { name = "httpx", specifier = ">=0.28" },
-    { name = "prompt-toolkit", marker = "extra == 'tui'", specifier = ">=3.0.52,<4" },
+    { name = "prompt-toolkit", specifier = ">=3.0.52,<4" },
     { name = "tomli-w", specifier = ">=1.2" },
 ]
 provides-extras = ["tui"]
