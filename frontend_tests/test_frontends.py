@@ -175,6 +175,38 @@ raise SystemExit(main())
             self.assertIn(str(self.root), next(u["content"][0]["content"]["text"]
                           for u in self.updates() if u.get("status") == "completed"))
 
+    async def test_cancel_one_command(self):
+        for wait in (0, None):  # A job that outlives the turn, then a command the turn waits for.
+            requests = []
+
+            async def shell(request, say):
+                requests.append(list(request["input"]))
+                if len(request["input"]) == 1:
+                    return [dict(type="function_call", name="shell", call_id=ident,
+                                 arguments=json.dumps(dict(command=command, wait=wait)))
+                            for ident, command in (("c1", "sleep 30"), ("c2", "sleep .3; echo kept"))
+                            ], done("tool_use")[1]
+                return done()
+
+            with self.subTest(wait=wait), patch.object(responses, "respond", shell):
+                self.out.clear()
+                self.server = acp.Server(self.root / f"state-{wait}", self.out.append)
+                sid = await self.session()
+                await self.rpc("session/prompt", 2, sessionId=sid, prompt=[acp.text("go")])
+                await self.until(lambda: {u["toolCallId"] for u in self.updates()
+                                          if u.get("capabilities") == {"cancel": {}}} == {"c1", "c2"})
+                if wait == 0:
+                    await self.until(lambda: len(requests) == 2)
+                await self.rpc("tool_call/cancel", 3, sessionId=sid, toolCallId="c1")
+                await self.until(lambda: not self.server.sessions[sid].tools)
+                ended = {u["toolCallId"]: u["status"] for u in self.updates()
+                         if u.get("status") in ("completed", "cancelled", "failed")}
+                self.assertEqual(ended, {"c1": "cancelled", "c2": "completed"})
+                await self.until(lambda: "[killed]" in str(requests[-1]) and "kept" in str(requests[-1]))
+                await self.rpc("tool_call/cancel", 4, sessionId=sid, toolCallId="c1")
+                self.assertEqual(self.out[-1]["error"]["code"], -32602)
+                await self.server.sessions[sid].close()
+
     async def test_resume_of_a_live_session_reports_its_jobs(self):
         async def shell(request, say):
             if len(request["input"]) == 1:
@@ -195,6 +227,30 @@ raise SystemExit(main())
                 self.assertEqual(state["state"], "idle")
                 self.assertEqual(state["background"], [dict(type="tool_call", toolCallId=call["toolCallId"])])
             await self.until(lambda: any(u.get("status") == "completed" for u in self.updates()))
+
+    async def test_a_job_lost_to_a_restart_is_reported_once(self):
+        requests = []
+
+        async def shell(request, say):
+            requests.append(json.dumps(request["input"]))
+            if len(requests) == 1:
+                call = dict(type="function_call", name="shell", call_id="c1",
+                            arguments=json.dumps(dict(command="sleep 30", wait=0)))
+                return [call], done("tool_use")[1]
+            return done()
+
+        with patch.object(responses, "respond", shell):
+            sid = await self.session()
+            await self.rpc("session/prompt", 2, sessionId=sid, prompt=[acp.text("start")])
+            await self.until(lambda: len(requests) == 2)
+            for count in (3, 4):
+                await self.server.sessions[sid].close()
+                self.server = acp.Server(self.root / "state", self.out.append)
+                await self.initialize()
+                await self.rpc("session/resume", sessionId=sid, cwd=str(self.root))
+                await self.rpc("session/prompt", 2, sessionId=sid, prompt=[acp.text("next")])
+                await self.until(lambda: len(requests) == count)
+                self.assertEqual(requests[-1].count("the job c1 was interrupted"), 1)
 
     async def test_closing_an_unused_session_discards_it(self):
         sid = await self.session()

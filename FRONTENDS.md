@@ -59,7 +59,7 @@ event interface. Public events can still contain sensitive tool output.
 
 `akern-acp` uses newline-delimited JSON-RPC on stdio. The client selects the version at initialization. With the
 [ACP v2 preview](https://agentclientprotocol.com/protocol/v2/overview), it supports initialize, session/new, session/list, session/resume,
-session/prompt, session/cancel, session/update, session/close and session/set_config_option.
+session/prompt, session/cancel, session/update, session/close, session/set_config_option and tool_call/cancel.
 It accepts text and resource links (rendered as text without fetching).
 ACP v1 clients such as Zed can send protocolVersion 1 with optional clientInfo.
 They receive the final stopReason when foreground work finishes. Use session/load
@@ -82,7 +82,8 @@ Use an absolute cwd and resume from the same directory. Omit replayFrom
 to reconnect without history. Set it to `{"type":"start"}` to replay the
 retained transcript before the response. An idempotencyKey reuses an inserted
 message ID within the session. Foreground cancellation preserves background
-work. Closing releases the whole session, including running commands.
+work. On v2, tool_call/cancel kills one running command and the turn goes on
+without it. Closing releases the whole session, including running commands.
 A session closed before its first prompt is discarded. Resuming a session that is still open
 reports its running commands and current state again, without restarting anything.
 

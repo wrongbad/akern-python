@@ -145,7 +145,8 @@ class Conversation:
     def running_tool(self, call):
         args = self.tools[call]
         self.update("tool_call_update", toolCallId=call, name="shell", kind="execute",
-                    status="in_progress", title=args["command"], rawInput=args)
+                    status="in_progress", title=args["command"], rawInput=args,
+                    capabilities=dict(cancel={}))
 
     def synchronize(self):
         """Every v2 resume ends with the current state, after the jobs it lists."""
@@ -286,6 +287,7 @@ class ConversationV1(Conversation):
 
     def update(self, update_kind, **data):
         if update_kind == "tool_call_update":
+            data.pop("capabilities", None)
             if "title" in data:
                 update_kind = "tool_call"
             if data.get("status") == "cancelled":
@@ -445,7 +447,8 @@ class Server:
             return self.open(dict(params, replayFrom={"type": "start"}), False)
         if method in ("session/new", "session/resume"):
             return self.open(params, method == "session/new")
-        if method not in ("session/prompt", "session/cancel", "session/close", "session/set_config_option"):
+        known = ["session/prompt", "session/cancel", "session/close", "session/set_config_option"]
+        if method not in known + ["tool_call/cancel"] * (self.version == 2):
             raise Failure(-32601, "Method not found")
         sid = params.get("sessionId")
         if not isinstance(sid, str):
@@ -462,6 +465,11 @@ class Server:
             raise Failure(-32002, "Inactive session")
         if method == "session/cancel":
             current.core.submit(dict(type="abort"))
+            return {}
+        if method == "tool_call/cancel":
+            if params.get("toolCallId") not in current.tools:
+                raise ValueError("no such running tool call")
+            current.core.submit(dict(type="cancel", call=params["toolCallId"]))
             return {}
         if method == "session/set_config_option":
             return await self.configure(current, params)

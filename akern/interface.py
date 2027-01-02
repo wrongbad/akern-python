@@ -49,9 +49,11 @@ def validate(command):
             if not isinstance(command.get("jobs", False), bool):
                 raise ValueError("jobs must be boolean")
             return dict(type="abort", jobs=command.get("jobs", False))
+        case {"type": "cancel", "call": str(call)}:
+            return dict(type="cancel", call=call)
         case {"type": "exit" | "eof" as kind}:
             return dict(type=kind)
-    raise ValueError("expected send, abort, eof or exit")
+    raise ValueError("expected send, abort, cancel, eof or exit")
 
 
 def public(event):

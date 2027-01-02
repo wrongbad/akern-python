@@ -265,7 +265,18 @@ class Context:
         self.pending = []
         self.meter = ""
         has_context = self.file.exists()
+        jobs, lost = set(), set()  # lost: a restart ended them, and no turn has said so since
         for event in session.history:
+            match event["type"]:
+                case "job":
+                    jobs.add(event["call"])
+                case "block":
+                    jobs.discard(event["call"])
+                case "hello":
+                    lost |= jobs
+                    jobs = set()
+                case "turn_start":
+                    lost = set()
             if event["type"] == "message":
                 self.pending.extend(items(event["message"]))
             elif event["type"] == "turn_end":
@@ -273,6 +284,10 @@ class Context:
             elif event["type"] == "turn_start" and has_context:
                 self.pending = []  # they are in the file
         self.interrupt(self.pending)
+        lost |= jobs
+        if lost:
+            notes = [text(f"[the job {i} was interrupted: no result will come]") for i in sorted(lost)]
+            self.pending.append({"type": "message", "role": "user", "content": notes})
 
     def interrupt(self, history):
         """Supply missing results after a restart or a rollback, without running calls."""
@@ -430,6 +445,11 @@ async def run(session, workers):
                     for job in jobs:
                         job.task.cancel()
                     jobs.clear()
+            case {"type": "cancel", "call": ident}:  # One command. The turn goes on without it.
+                for call in [*calls, *jobs]:
+                    if call.id == ident and call.process and not call.task.cancelling():
+                        call.task.cancel()
+                continue
             case {"type": "turn_end", "stop": stop}:
                 failed = stop == "error"
                 for use in model_task.result():
